@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationTitle>Ray</ApplicationTitle>
+    <RootNamespace>Ray.App</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Main.fs" />
+    <Compile Include="App.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Ray.Core\Ray.Core.fsproj" />
+    <ProjectReference Include="..\Ray.Engine\Ray.Engine.fsproj" />
+    <ProjectReference Include="..\Ray.Http\Ray.Http.fsproj" />
+    <ProjectReference Include="..\Ray.Hls\Ray.Hls.fsproj" />
+    <ProjectReference Include="..\Ray.Torrent\Ray.Torrent.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.1.2" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.1.2" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.2" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.1.2" />
+    <PackageReference Include="Avalonia.FuncUI" Version="2.0.0" />
+    <PackageReference Include="Avalonia.FuncUI.Elmish" Version="2.0.0" />
+  </ItemGroup>
+</Project>

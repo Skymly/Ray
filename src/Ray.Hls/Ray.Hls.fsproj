@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <Compile Include="Playlist.fs" />
+    <Compile Include="HlsDownloader.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Ray.Core\Ray.Core.fsproj" />
+    <ProjectReference Include="..\Ray.Engine\Ray.Engine.fsproj" />
+    <ProjectReference Include="..\Ray.Http\Ray.Http.fsproj" />
+  </ItemGroup>
+</Project>

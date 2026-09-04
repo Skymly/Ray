@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <Compile Include="BandwidthLimiter.fs" />
+    <Compile Include="DiskWriter.fs" />
+    <Compile Include="Store.fs" />
+    <Compile Include="Session.fs" />
+    <Compile Include="DownloadManager.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Ray.Core\Ray.Core.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.19" />
+  </ItemGroup>
+</Project>

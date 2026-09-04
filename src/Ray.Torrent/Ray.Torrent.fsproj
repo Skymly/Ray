@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <Compile Include="Trackers.fs" />
+    <Compile Include="TorrentSession.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Ray.Core\Ray.Core.fsproj" />
+    <ProjectReference Include="..\Ray.Engine\Ray.Engine.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="MonoTorrent" Version="3.0.2" />
+  </ItemGroup>
+</Project>

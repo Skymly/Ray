@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Ray.App/Ray.App.fsproj" />
+    <Project Path="src/Ray.Core/Ray.Core.fsproj" />
+    <Project Path="src/Ray.Engine/Ray.Engine.fsproj" />
+    <Project Path="src/Ray.Hls/Ray.Hls.fsproj" />
+    <Project Path="src/Ray.Http/Ray.Http.fsproj" />
+    <Project Path="src/Ray.Torrent/Ray.Torrent.fsproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Ray.Tests/Ray.Tests.fsproj" />
+  </Folder>
+</Solution>

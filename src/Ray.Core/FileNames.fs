@@ -1,0 +1,75 @@
+namespace Ray.Core
+
+open System
+open System.IO
+
+module FileNames =
+    let private reserved =
+        let numbered =
+            [ 1..9 ]
+            |> List.collect (fun i -> [ $"COM{i}"; $"LPT{i}" ])
+
+        set (
+            "CON" :: "PRN" :: "AUX" :: "NUL" :: numbered
+            |> List.map (fun s -> s.ToUpperInvariant())
+        )
+
+    let sanitize (name: string) =
+        let normalized = name.Replace('/', Path.DirectorySeparatorChar)
+        let baseName =
+            try
+                Path.GetFileName normalized
+            with _ ->
+                name
+
+        let cleaned =
+            baseName.ToCharArray()
+            |> Array.map (fun c ->
+                if c = char 0 || Array.contains c (Path.GetInvalidFileNameChars()) then
+                    '_'
+                else
+                    c)
+            |> String
+
+        let trimmed = cleaned.Trim().TrimEnd('.')
+        let fallback = if String.IsNullOrWhiteSpace trimmed then "download" else trimmed
+        let stem = Path.GetFileNameWithoutExtension fallback
+        let ext = Path.GetExtension fallback
+
+        let safeStem =
+            if reserved.Contains(stem.ToUpperInvariant()) then "_" + stem else stem
+
+        let combined = safeStem + ext
+        let maxLen = 200
+
+        if combined.Length <= maxLen then
+            combined
+        else
+            let keepExt = if ext.Length < 20 then ext else ""
+            combined.Substring(0, maxLen - keepExt.Length) + keepExt
+
+    let fromUrl (url: string) =
+        try
+            let uri = Uri(url)
+            if uri.Scheme = "magnet" then
+                "magnet-download"
+            else
+                let last = uri.AbsolutePath.Split('/') |> Array.last
+                let decoded = Uri.UnescapeDataString last
+                sanitize (if String.IsNullOrWhiteSpace decoded then "download" else decoded)
+        with _ ->
+            "download"
+
+    let uniquePath (path: string) =
+        if not (File.Exists path) then
+            path
+        else
+            let dir = Path.GetDirectoryName path
+            let stem = Path.GetFileNameWithoutExtension path
+            let ext = Path.GetExtension path
+
+            let rec loop n =
+                let candidate = Path.Combine(dir, $"{stem} ({n}){ext}")
+                if File.Exists candidate then loop (n + 1) else candidate
+
+            loop 1
