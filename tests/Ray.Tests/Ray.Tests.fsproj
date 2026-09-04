@@ -9,6 +9,7 @@
     <Compile Include="HttpTests.fs" />
     <Compile Include="EngineTests.fs" />
     <Compile Include="TrackersTests.fs" />
+    <Compile Include="MagnetMetadataTests.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />

@@ -4,12 +4,16 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Net
+open System.Net.Http
+open System.Threading
 open System.Threading.Tasks
 open MonoTorrent
 open MonoTorrent.Client
 open Ray.Engine
 
 module TorrentDownload =
+    let mutable private warmupCts = new CancellationTokenSource()
+
     let createEngine (cacheDir: string) =
         Directory.CreateDirectory cacheDir |> ignore
 
@@ -26,13 +30,38 @@ module TorrentDownload =
                 CacheDirectory = cacheDir,
                 DhtEndPoint = IPEndPoint(IPAddress.Any, 0),
                 ListenEndPoints = listen,
+                ConnectionTimeout = TimeSpan.FromSeconds 7.0,
                 MaximumConnections = 200,
-                MaximumHalfOpenConnections = 16,
+                MaximumHalfOpenConnections = 32,
                 MaximumOpenFiles = 32
             )
                 .ToSettings()
 
-        new ClientEngine(settings)
+        let engine = new ClientEngine(settings)
+
+        try
+            warmupCts.Cancel()
+        with _ ->
+            ()
+
+        warmupCts <- new CancellationTokenSource()
+        let token = warmupCts.Token
+
+        // Start DHT bootstrap at app launch so the first magnet does not wait
+        // on router DNS / routing-table fill. Cancelled when a real torrent starts.
+        task {
+            try
+                let dummy =
+                    MagnetLink.Parse "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+
+                let! _ = engine.DownloadMetadataAsync(dummy, token)
+                ()
+            with _ ->
+                ()
+        }
+        |> ignore
+
+        engine
 
     let private sameTorrent (manager: TorrentManager) (url: string) =
         if url.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) then
@@ -141,20 +170,27 @@ module TorrentDownload =
             elif not (String.IsNullOrWhiteSpace manager.ContainingDirectory) then
                 ctx.Sink.SetSavePath manager.ContainingDirectory
 
-    let private report (manager: TorrentManager) (ctx: SessionContext) =
-        let name =
-            if not (String.IsNullOrWhiteSpace manager.Name) && manager.Name <> "metadata" then
-                manager.Name
-            else
-                match manager.State with
-                | TorrentState.Metadata -> "正在获取磁力元数据…"
-                | TorrentState.Hashing
-                | TorrentState.HashingPaused -> "正在校验…"
-                | TorrentState.Starting -> "正在启动…"
-                | TorrentState.Error -> "出错"
-                | _ -> ctx.Info.FileName
+    let private displayName (manager: TorrentManager) (ctx: SessionContext) =
+        if not (String.IsNullOrWhiteSpace manager.Name) && manager.Name <> "metadata" then
+            manager.Name
+        else
+            ctx.Info.FileName
 
-        ctx.Sink.SetFileName name
+    let private applyMagnetHint (url: string) (ctx: SessionContext) =
+        if url.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) then
+            try
+                let link = MagnetLink.Parse url
+
+                if not (String.IsNullOrWhiteSpace link.Name) then
+                    ctx.Sink.SetFileName link.Name
+
+                if link.Size.HasValue && link.Size.Value > 0L then
+                    ctx.Sink.SetTotal link.Size.Value
+            with _ ->
+                ()
+
+    let private report (manager: TorrentManager) (ctx: SessionContext) =
+        ctx.Sink.SetFileName (displayName manager ctx)
         applyPaths manager ctx
         ctx.Sink.SetDownloaded (downloadedBytes manager)
 
@@ -185,6 +221,62 @@ module TorrentDownload =
             | _ -> do! manager.StartAsync()
         }
 
+    let private swapInTorrent (engine: ClientEngine) (manager: TorrentManager) (torrent: Torrent) (saveDir: string) = task {
+        try
+            do! manager.StopAsync(TimeSpan.FromSeconds 2.0)
+        with _ ->
+            ()
+
+        try
+            let! _ = engine.RemoveAsync(manager, RemoveMode.KeepAllData)
+            ()
+        with _ ->
+            ()
+
+        let! next = engine.AddAsync(torrent, saveDir)
+        addTrackers next
+        do! ensureStarted next
+        return next
+    }
+
+    let private resolveMetadata
+        (engine: ClientEngine)
+        (manager: TorrentManager)
+        (saveDir: string)
+        (link: MagnetLink)
+        (ct: CancellationToken)
+        =
+        task {
+            if manager.HasMetadata then
+                return manager
+            else
+                use raceCts = CancellationTokenSource.CreateLinkedTokenSource ct
+                let httpTask = MagnetMetadata.tryFetch link raceCts.Token
+                let waitTask = manager.WaitForMetadataAsync raceCts.Token
+                let! finished = Task.WhenAny(httpTask, waitTask)
+
+                if manager.HasMetadata then
+                    raceCts.Cancel()
+                    return manager
+                elif obj.ReferenceEquals(finished, httpTask) then
+                    match httpTask.Result with
+                    | Some torrent ->
+                        raceCts.Cancel()
+
+                        try
+                            do! waitTask
+                        with _ ->
+                            ()
+
+                        return! swapInTorrent engine manager torrent saveDir
+                    | None ->
+                        do! waitTask
+                        return manager
+                else
+                    raceCts.Cancel()
+                    return manager
+        }
+
     let start (engine: ClientEngine) (ctx: SessionContext) : Task =
         task {
             let url = ctx.Info.Url
@@ -198,13 +290,13 @@ module TorrentDownload =
                     dir
 
             Directory.CreateDirectory saveDir |> ignore
-            ctx.Sink.SetFileName "正在连接 BitTorrent 网络…"
+            applyMagnetHint url ctx
 
             let existing =
                 engine.Torrents
                 |> Seq.tryFind (fun m -> sameTorrent m url)
 
-            let! (manager: TorrentManager) =
+            let! added =
                 match existing with
                 | Some m -> Task.FromResult m
                 | None ->
@@ -224,14 +316,21 @@ module TorrentDownload =
                             return! engine.AddAsync(torrent, saveDir)
                     }
 
+            let mutable manager = added
             addTrackers manager
 
             try
                 do! ensureStarted manager
 
-                if not manager.HasMetadata then
-                    ctx.Sink.SetFileName "正在获取磁力元数据…"
-                    do! manager.WaitForMetadataAsync(ctx.Ct)
+                try
+                    warmupCts.Cancel()
+                with _ ->
+                    ()
+
+                if not manager.HasMetadata && url.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) then
+                    let link = Trackers.sanitizeMagnet (MagnetLink.Parse url)
+                    let! resolved = resolveMetadata engine manager saveDir link ctx.Ct
+                    manager <- resolved
 
                 applyPaths manager ctx
 

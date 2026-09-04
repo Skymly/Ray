@@ -116,4 +116,6 @@ module Trackers =
                | _ -> () |]
 
     let sanitizeMagnet (link: MagnetLink) =
-        MagnetLink(link.InfoHashes, link.Name, sanitize link.AnnounceUrls, link.Webseeds, link.Size)
+        // Known-good UDP trackers first so metadata announce does not wait on
+        // the dead HTTP dump that many magnets still carry.
+        MagnetLink(link.InfoHashes, link.Name, sanitize (Seq.append extra link.AnnounceUrls), link.Webseeds, link.Size)

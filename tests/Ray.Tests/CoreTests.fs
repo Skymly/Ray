@@ -17,6 +17,12 @@ let ``sanitize blocks reserved windows names`` () =
 let ``fromUrl uses last path segment`` () =
     Assert.Equal("file.zip", FileNames.fromUrl "https://cdn.example.com/a/b/file.zip?token=1")
     Assert.Equal("magnet-download", FileNames.fromUrl "magnet:?xt=urn:btih:abc")
+    Assert.Equal("[FHD]KAWD-795", FileNames.fromUrl "magnet:?xt=urn:btih:abc&dn=%5BFHD%5DKAWD-795&xl=5309311682")
+
+[<Fact>]
+let ``magnetSize reads xl`` () =
+    Assert.Equal(Some 5309311682L, FileNames.magnetSize "magnet:?xt=urn:btih:abc&dn=x&xl=5309311682")
+    Assert.True(FileNames.magnetSize("magnet:?xt=urn:btih:abc").IsNone)
 
 [<Fact>]
 let ``protocol detect`` () =

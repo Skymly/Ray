@@ -48,11 +48,55 @@ module FileNames =
             let keepExt = if ext.Length < 20 then ext else ""
             combined.Substring(0, maxLen - keepExt.Length) + keepExt
 
+    let private magnetValue (url: string) (key: string) =
+        let marker = key + "="
+
+        let rec find start =
+            let i = url.IndexOf(marker, start, StringComparison.OrdinalIgnoreCase)
+
+            if i < 0 then
+                None
+            elif i = 0 || url[i - 1] = '?' || url[i - 1] = '&' then
+                let vStart = i + marker.Length
+                let vEnd = url.IndexOfAny([| '&'; '#' |], vStart)
+                let raw =
+                    if vEnd < 0 then url.Substring vStart else url.Substring(vStart, vEnd - vStart)
+
+                Some raw
+            else
+                find (i + marker.Length)
+
+        find 0
+
+    let magnetDisplayName (url: string) =
+        match magnetValue url "dn" with
+        | None
+        | Some "" -> None
+        | Some raw ->
+            try
+                let decoded = Uri.UnescapeDataString(raw.Replace('+', ' '))
+
+                if String.IsNullOrWhiteSpace decoded then
+                    None
+                else
+                    Some(sanitize decoded)
+            with _ ->
+                None
+
+    let magnetSize (url: string) =
+        match magnetValue url "xl" with
+        | None -> None
+        | Some raw ->
+            match Int64.TryParse raw with
+            | true, n when n > 0L -> Some n
+            | _ -> None
+
     let fromUrl (url: string) =
         try
             let uri = Uri(url)
+
             if uri.Scheme = "magnet" then
-                "magnet-download"
+                magnetDisplayName url |> Option.defaultValue "magnet-download"
             else
                 let last = uri.AbsolutePath.Split('/') |> Array.last
                 let decoded = Uri.UnescapeDataString last

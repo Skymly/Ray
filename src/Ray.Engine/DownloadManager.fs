@@ -273,6 +273,11 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
         let fileName = FileNames.fromUrl trimmed
         let dest = FileNames.uniquePath (Path.Combine(saveDir, fileName))
 
+        let progress =
+            match FileNames.magnetSize trimmed with
+            | Some n -> { Progress.empty with Total = Some n }
+            | None -> Progress.empty
+
         let info =
             { Id = id
               Url = trimmed
@@ -280,7 +285,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
               SavePath = dest
               Protocol = protocol
               State = Running
-              Progress = Progress.empty
+              Progress = progress
               Error = None
               CreatedAt = DateTimeOffset.Now }
 

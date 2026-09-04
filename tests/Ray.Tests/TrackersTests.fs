@@ -87,5 +87,7 @@ let ``sanitizeMagnet strips the bloated public tracker dump`` () =
     Assert.True(sanitized.AnnounceUrls.Count <= Trackers.maxAnnounce)
     Assert.Contains("http://sukebei.tracker.wf:8888/announce", sanitized.AnnounceUrls)
     Assert.Contains("udp://tracker.opentrackr.org:1337/announce", sanitized.AnnounceUrls)
+    Assert.Contains("udp://tracker.openbittorrent.com:6969/announce", sanitized.AnnounceUrls)
     Assert.DoesNotContain("udp://9.rarbg.com:2710/announce", sanitized.AnnounceUrls)
     Assert.DoesNotContain("udp://tracker.publicbt.com:80/announce", sanitized.AnnounceUrls)
+    Assert.Equal("udp://tracker.opentrackr.org:1337/announce", sanitized.AnnounceUrls[0])
