@@ -25,7 +25,7 @@ let ``v1Hex is uppercase`` () =
 [<Fact>]
 let ``cacheUrls embed the hex`` () =
     let urls = MagnetMetadata.cacheUrls "69AA71239F45D7A6BD2132ABC52D46760CDEE148"
-    Assert.Equal(3, urls.Length)
+    Assert.Equal(5, urls.Length)
 
     Assert.All(
         urls,

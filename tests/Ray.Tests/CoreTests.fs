@@ -46,3 +46,23 @@ let ``chunk split covers the whole file`` () =
 [<Fact>]
 let ``chunk split empty`` () =
     Assert.True((Chunks.split 0L 4).IsEmpty)
+
+[<Fact>]
+let ``links parse keeps downloadable lines`` () =
+    let urls =
+        Links.parse (
+            "https://cdn.example.com/a.bin\n"
+            + "magnet:?xt=urn:btih:abc\n"
+            + "hello world\n"
+            + "https://x.test/video.m3u8"
+        )
+
+    Assert.Equal(3, urls.Length)
+    Assert.Equal("https://cdn.example.com/a.bin", urls[0])
+    Assert.Equal("magnet:?xt=urn:btih:abc", urls[1])
+    Assert.Equal("https://x.test/video.m3u8", urls[2])
+
+[<Fact>]
+let ``links sources falls back to the whole trimmed text`` () =
+    Assert.Equal<string>([| "not-a-url" |], Links.sources "  not-a-url  ")
+    Assert.Empty(Links.sources "   ")

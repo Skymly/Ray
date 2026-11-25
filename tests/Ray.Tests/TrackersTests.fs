@@ -58,10 +58,11 @@ let ``missing skips trackers already on the magnet`` () =
 
     let toAdd = Trackers.missing Trackers.extra existing
 
-    Assert.True(
-        (toAdd = [| "udp://tracker.openbittorrent.com:6969/announce"
-                    "http://tracker.openbittorrent.com:80/announce" |])
-    )
+    // Everything in extra that is not already on the magnet should be returned.
+    Assert.All(toAdd, fun u -> Assert.DoesNotContain(u, existing))
+    Assert.Contains("udp://tracker.openbittorrent.com:6969/announce", toAdd)
+    Assert.Contains("http://tracker.openbittorrent.com:80/announce", toAdd)
+    Assert.Equal(Trackers.extra.Length - existing.Length, toAdd.Length)
 
 [<Fact>]
 let ``sanitizeMagnet strips the bloated public tracker dump`` () =
@@ -85,9 +86,9 @@ let ``sanitizeMagnet strips the bloated public tracker dump`` () =
     Assert.Equal(parsed.Name, sanitized.Name)
     Assert.Equal(parsed.Size, sanitized.Size)
     Assert.True(sanitized.AnnounceUrls.Count <= Trackers.maxAnnounce)
-    Assert.Contains("http://sukebei.tracker.wf:8888/announce", sanitized.AnnounceUrls)
+    // Magnet's own (non-dead) trackers come first.
+    Assert.Equal("http://sukebei.tracker.wf:8888/announce", sanitized.AnnounceUrls[0])
     Assert.Contains("udp://tracker.opentrackr.org:1337/announce", sanitized.AnnounceUrls)
     Assert.Contains("udp://tracker.openbittorrent.com:6969/announce", sanitized.AnnounceUrls)
     Assert.DoesNotContain("udp://9.rarbg.com:2710/announce", sanitized.AnnounceUrls)
     Assert.DoesNotContain("udp://tracker.publicbt.com:80/announce", sanitized.AnnounceUrls)
-    Assert.Equal("udp://tracker.opentrackr.org:1337/announce", sanitized.AnnounceUrls[0])
