@@ -4,5 +4,8 @@
     <LangVersion>latest</LangVersion>
     <Deterministic>true</Deterministic>
     <NeutralLanguage>zh-CN</NeutralLanguage>
+    <Version>1.0.0</Version>
+    <Authors>Skymly</Authors>
+    <Product>Ray</Product>
   </PropertyGroup>
 </Project>
