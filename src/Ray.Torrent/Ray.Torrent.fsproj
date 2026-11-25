@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <Compile Include="Trackers.fs" />
+    <Compile Include="TrackerList.fs" />
     <Compile Include="MagnetMetadata.fs" />
     <Compile Include="TorrentSession.fs" />
   </ItemGroup>

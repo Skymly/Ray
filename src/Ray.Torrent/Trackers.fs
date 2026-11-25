@@ -6,16 +6,31 @@ open MonoTorrent
 
 module Trackers =
     /// MonoTorrent 3.0.2 TrackerManager double-completes a ReusableTask when
-    /// a magnet carries dozens of trackers. Keep the magnet list small.
-    let maxAnnounce = 8
+    /// a magnet carries dozens of trackers. 16 stays under "dozens" while
+    /// leaving room for the magnet's own trackers plus a few extras.
+    let maxAnnounce = 16
 
+    /// Long-lived, broadly reachable trackers. The runtime list fetched by
+    /// TrackerList supplements these; cold/old swarms benefit from the wider
+    /// announce surface. Ordered roughly by reachability, UDP first.
     let extra =
         [| "udp://tracker.opentrackr.org:1337/announce"
            "udp://open.stealth.si:80/announce"
            "udp://tracker.openbittorrent.com:6969/announce"
            "udp://exodus.desync.com:6969/announce"
            "udp://tracker.torrent.eu.org:451/announce"
-           "http://tracker.openbittorrent.com:80/announce" |]
+           "udp://tracker.tiny-vps.com:6969/announce"
+           "udp://tracker.dler.org:6969/announce"
+           "udp://tracker1.mirrorxpro.org:2710/announce"
+           "udp://tracker2.mirrorxpro.org:2710/announce"
+           "udp://bt1.archive.org:6969/announce"
+           "udp://bt2.archive.org:6969/announce"
+           "udp://tracker.bittorrent.com:6969/announce"
+           "http://tracker.openbittorrent.com:80/announce"
+           "http://tracker.dler.org:6969/announce"
+           "http://tracker.gbitt.info:80/announce"
+           "https://tracker.gbitt.info:443/announce"
+           "https://tracker.tamersunion.org:443/announce" |]
 
     let private deadHosts =
         HashSet<string>(
@@ -63,7 +78,7 @@ module Trackers =
             StringComparer.OrdinalIgnoreCase
         )
 
-    let private keyOf (url: string) =
+    let keyOf (url: string) =
         match Uri.TryCreate(url, UriKind.Absolute) with
         | true, uri ->
             match uri.Scheme.ToLowerInvariant() with
@@ -115,7 +130,17 @@ module Trackers =
                | Some key when seen.Add key -> url
                | _ -> () |]
 
-    let sanitizeMagnet (link: MagnetLink) =
-        // Known-good UDP trackers first so metadata announce does not wait on
-        // the dead HTTP dump that many magnets still carry.
-        MagnetLink(link.InfoHashes, link.Name, sanitize (Seq.append extra link.AnnounceUrls), link.Webseeds, link.Size)
+    let sanitizeMagnetWith (extraTrackers: string seq) (link: MagnetLink) =
+        // Magnet's own trackers first (the publisher picked them for a reason),
+        // then runtime-fetched trackers, then the hard-coded extras, all
+        // capped to maxAnnounce by sanitize. Keeping the total small avoids
+        // MonoTorrent 3.0.2's TrackerManager ReusableTask double-complete bug.
+        MagnetLink(
+            link.InfoHashes,
+            link.Name,
+            sanitize (Seq.append link.AnnounceUrls (Seq.append extraTrackers extra)),
+            link.Webseeds,
+            link.Size
+        )
+
+    let sanitizeMagnet (link: MagnetLink) = sanitizeMagnetWith [] link

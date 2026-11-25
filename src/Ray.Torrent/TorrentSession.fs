@@ -9,6 +9,7 @@ open System.Threading
 open System.Threading.Tasks
 open MonoTorrent
 open MonoTorrent.Client
+open Ray.Core
 open Ray.Engine
 
 module TorrentDownload =
@@ -81,13 +82,30 @@ module TorrentDownload =
             manager.TrackerManager.Tiers
             |> Seq.collect (fun tier -> tier.Trackers)
             |> Seq.map (fun tracker -> tracker.Uri.ToString())
+            |> Seq.toList
 
-        for tr in Trackers.missing Trackers.extra existing do
-            try
-                manager.TrackerManager.AddTrackerAsync(Uri tr).GetAwaiter().GetResult()
-                |> ignore
-            with _ ->
-                ()
+        // Only top up trackers for .torrent files (magnet links already got
+        // their full set via sanitizeMagnetWith). Cap the manager's total at
+        // maxAnnounce so MonoTorrent 3.0.2's AddTrackerAsync ReusableTask
+        // double-complete bug stays away.
+        let room = max 0 (Trackers.maxAnnounce - existing.Length)
+
+        if room = 0 then
+            ()
+        else
+            let cacheDir = EngineSettings.appDataDirectory ()
+            let candidates = Array.append Trackers.extra (TrackerList.cached cacheDir)
+
+            let toAdd =
+                Trackers.missing candidates existing
+                |> Array.truncate room
+
+            for tr in toAdd do
+                try
+                    manager.TrackerManager.AddTrackerAsync(Uri tr).GetAwaiter().GetResult()
+                    |> ignore
+                with _ ->
+                    ()
 
     let private exceptionChain (ex: exn) =
         let rec loop (e: exn) (acc: string list) =
@@ -292,6 +310,13 @@ module TorrentDownload =
             Directory.CreateDirectory saveDir |> ignore
             applyMagnetHint url ctx
 
+            // Refresh the public tracker list cache (24h TTL). When the cache
+            // is fresh this returns immediately; otherwise it fetches from
+            // GitHub with an 8s timeout. A cold swarm needs every tracker it
+            // can get, so wait for the list before adding the torrent.
+            let cacheDir = EngineSettings.appDataDirectory ()
+            let! runtimeTrackers = TrackerList.tryLoad ctx.Http cacheDir ctx.Ct
+
             let existing =
                 engine.Torrents
                 |> Seq.tryFind (fun m -> sameTorrent m url)
@@ -302,7 +327,8 @@ module TorrentDownload =
                 | None ->
                     task {
                         if url.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) then
-                            return! engine.AddAsync(Trackers.sanitizeMagnet (MagnetLink.Parse url), saveDir)
+                            let link = Trackers.sanitizeMagnetWith runtimeTrackers (MagnetLink.Parse url)
+                            return! engine.AddAsync(link, saveDir)
                         elif
                             url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
                             || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)

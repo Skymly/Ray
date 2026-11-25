@@ -21,8 +21,12 @@ module MagnetMetadata =
             Some(v1.ToHex().ToUpperInvariant())
 
     let cacheUrls (hex: string) =
+        // Multiple mirrors: tryFetchWith races them and takes the first hit.
+        // Cold swarms often have metadata cached on only one of these.
         [| $"https://itorrents.org/torrent/{hex}.torrent"
+           $"https://torrent.itorrents.org/torrent/{hex}.torrent"
            $"https://torrage.info/torrent.php?h={hex}"
+           $"http://torcache.site/torrent/{hex}.torrent"
            $"https://watercache.nanobytes.org/get/{hex}" |]
 
     let tryLoad (expected: InfoHashes) (bytes: byte[]) =
