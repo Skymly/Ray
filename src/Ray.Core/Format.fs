@@ -38,3 +38,9 @@ module Format =
         | Completed -> "完成"
         | Failed -> "失败"
         | Canceled -> "已取消"
+
+    let protocol =
+        function
+        | Http -> "HTTP"
+        | Hls -> "HLS"
+        | Torrent -> "BT"

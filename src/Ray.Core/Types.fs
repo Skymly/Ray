@@ -96,6 +96,7 @@ type EngineSettings =
       GlobalConnections: int
       ChunkSizeBytes: int
       MaxRetries: int
+      MaxConcurrentTasks: int
       SpeedLimitBytesPerSecond: int64 option }
 
 module EngineSettings =
@@ -109,6 +110,7 @@ module EngineSettings =
           GlobalConnections = 32
           ChunkSizeBytes = 4 * 1024 * 1024
           MaxRetries = 5
+          MaxConcurrentTasks = 3
           SpeedLimitBytesPerSecond = None }
 
     let appDataDirectory () =
@@ -116,3 +118,15 @@ module EngineSettings =
             Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData
 
         IO.Path.Combine(root, "Ray")
+
+    let clamp (settings: EngineSettings) =
+        { settings with
+            ConnectionsPerTask = settings.ConnectionsPerTask |> max 1 |> min 64
+            GlobalConnections = settings.GlobalConnections |> max 1 |> min 256
+            ChunkSizeBytes = settings.ChunkSizeBytes |> max 64_000 |> min (64 * 1024 * 1024)
+            MaxRetries = settings.MaxRetries |> max 0 |> min 20
+            MaxConcurrentTasks = settings.MaxConcurrentTasks |> max 1 |> min 20
+            SpeedLimitBytesPerSecond =
+                match settings.SpeedLimitBytesPerSecond with
+                | Some n when n > 0L -> Some n
+                | _ -> None }
