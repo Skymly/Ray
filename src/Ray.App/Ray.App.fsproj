@@ -5,8 +5,15 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationTitle>Ray</ApplicationTitle>
     <RootNamespace>Ray.App</RootNamespace>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Product>Ray</Product>
+    <Authors>Skymly</Authors>
+    <Description>HTTP / HLS / BitTorrent 下载器</Description>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="Shell.fs" />
     <Compile Include="Main.fs" />
     <Compile Include="App.fs" />
     <Compile Include="Program.fs" />
