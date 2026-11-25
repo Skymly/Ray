@@ -3,6 +3,7 @@
     <Compile Include="BandwidthLimiter.fs" />
     <Compile Include="DiskWriter.fs" />
     <Compile Include="Store.fs" />
+    <Compile Include="SettingsStore.fs" />
     <Compile Include="Session.fs" />
     <Compile Include="DownloadManager.fs" />
   </ItemGroup>

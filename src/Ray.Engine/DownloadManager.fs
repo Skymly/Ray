@@ -65,9 +65,10 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
     let events = Event<EngineEvent>()
     let limiter = BandwidthLimiter()
     let gate = new SemaphoreSlim(max 1 settings.GlobalConnections, max 1 settings.GlobalConnections)
-    let mutable current = settings
+    let scheduler = obj ()
+    let mutable current = EngineSettings.clamp settings
 
-    do limiter.SetLimit settings.SpeedLimitBytesPerSecond
+    do limiter.SetLimit current.SpeedLimitBytesPerSecond
 
     let emit evt = events.Trigger evt
 
@@ -157,7 +158,34 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                         BytesPerSecond = 0L
                         Connections = 0 } })
 
-    member val Settings = current with get
+    let runningCount () =
+        tasks.Values
+        |> Seq.filter (fun rt -> not rt.Removed && rt.Info.State = Running)
+        |> Seq.length
+
+    let sameUrl (left: string) (right: string) =
+        String.Equals(left.Trim(), right.Trim(), StringComparison.OrdinalIgnoreCase)
+
+    let findDuplicate (url: string) =
+        tasks.Values
+        |> Seq.map (fun rt -> rt.Info)
+        |> Seq.tryFind (fun info ->
+            sameUrl info.Url url
+            && info.State <> Completed
+            && info.State <> Canceled)
+
+    let deleteSaved (path: string) =
+        try
+            if String.IsNullOrWhiteSpace path then
+                ()
+            elif File.Exists path then
+                File.Delete path
+            elif Directory.Exists path then
+                Directory.Delete(path, true)
+        with _ ->
+            ()
+
+    member _.Settings = current
 
     member _.Events = events.Publish
 
@@ -174,10 +202,10 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
         for info in store.LoadAll() do
             let recovered =
                 match info.State with
-                | Running -> { info with State = Paused }
+                | Running
+                | Queued -> { info with State = Paused }
                 | other -> info
 
-            if recovered.State = Running then ()
             persist recovered
 
             let rt =
@@ -205,60 +233,92 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
 
         let work = task {
             try
-                match handlers.TryGetValue rt.Info.Protocol with
-                | false, _ -> failwith $"未注册协议处理器: {rt.Info.Protocol}"
-                | true, handler ->
-                    let ctx =
-                        { Info = rt.Info
-                          Settings = current
-                          Store = store
-                          Http = http
-                          Limiter = limiter
-                          Gate = gate
-                          Sink = mkSink rt
-                          Ct = rt.Cts.Token }
+                try
+                    match handlers.TryGetValue rt.Info.Protocol with
+                    | false, _ -> failwith $"未注册协议处理器: {rt.Info.Protocol}"
+                    | true, handler ->
+                        let ctx =
+                            { Info = rt.Info
+                              Settings = current
+                              Store = store
+                              Http = http
+                              Limiter = limiter
+                              Gate = gate
+                              Sink = mkSink rt
+                              Ct = rt.Cts.Token }
 
-                    do! handler ctx
+                        do! handler ctx
 
-                    if not rt.Removed && not rt.Cts.IsCancellationRequested then
+                        if rt.Removed then
+                            ()
+                        elif rt.Cts.IsCancellationRequested then
+                            stopSpeed rt
+                            let state = if rt.Pausing then Paused else Canceled
+                            withInfo rt (fun info -> { info with State = state })
+                            publish rt
+                        else
+                            stopSpeed rt
+
+                            withInfo rt (fun info ->
+                                let downloaded =
+                                    match info.Progress.Total with
+                                    | Some t -> t
+                                    | None -> info.Progress.Downloaded
+
+                                { info with
+                                    State = Completed
+                                    Progress =
+                                        { info.Progress with
+                                            Downloaded = downloaded
+                                            BytesPerSecond = 0L
+                                            Connections = 0 } })
+
+                            publish rt
+                with
+                | :? OperationCanceledException
+                | :? TaskCanceledException ->
+                    if not rt.Removed then
+                        stopSpeed rt
+                        let state = if rt.Pausing then Paused else Canceled
+                        withInfo rt (fun info -> { info with State = state })
+                        publish rt
+                | ex ->
+                    if not rt.Removed then
                         stopSpeed rt
 
                         withInfo rt (fun info ->
-                            let downloaded =
-                                match info.Progress.Total with
-                                | Some t -> t
-                                | None -> info.Progress.Downloaded
-
                             { info with
-                                State = Completed
-                                Progress =
-                                    { info.Progress with
-                                        Downloaded = downloaded
-                                        BytesPerSecond = 0L
-                                        Connections = 0 } })
+                                State = Failed
+                                Error = Some ex.Message })
 
                         publish rt
-            with
-            | :? OperationCanceledException
-            | :? TaskCanceledException ->
-                if not rt.Removed then
-                    stopSpeed rt
-                    let state = if rt.Pausing then Paused else Canceled
-                    withInfo rt (fun info -> { info with State = state })
-                    publish rt
-            | ex ->
-                if not rt.Removed then
-                    stopSpeed rt
-
-                    withInfo rt (fun info ->
-                        { info with
-                            State = Failed
-                            Error = Some ex.Message })
-
-                    publish rt
+            finally
+                this.TryStartQueued()
         }
 
         rt.Run <- work :> Task
+
+    member private this.TryStartQueued() =
+        lock scheduler (fun () ->
+            let cap = max 1 current.MaxConcurrentTasks
+
+            let rec loop () =
+                if runningCount () >= cap then
+                    ()
+                else
+                    let next =
+                        tasks.Values
+                        |> Seq.filter (fun rt -> not rt.Removed && rt.Info.State = Queued)
+                        |> Seq.sortBy (fun rt -> rt.Info.CreatedAt)
+                        |> Seq.tryHead
+
+                    match next with
+                    | None -> ()
+                    | Some rt ->
+                        this.Launch rt
+                        loop ()
+
+            loop ())
 
     member this.Add(url: string, saveDir: string) =
         let trimmed = url.Trim()
@@ -266,44 +326,56 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
         if String.IsNullOrWhiteSpace trimmed then
             invalidArg "url" "URL 为空"
 
-        Directory.CreateDirectory saveDir |> ignore
+        match findDuplicate trimmed with
+        | Some existing ->
+            invalidOp $"任务已在列表中：{existing.FileName}"
+        | None ->
+            Directory.CreateDirectory saveDir |> ignore
 
-        let protocol = ProtocolDetect.fromUrl trimmed
-        let id = TaskId.create ()
-        let fileName = FileNames.fromUrl trimmed
-        let dest = FileNames.uniquePath (Path.Combine(saveDir, fileName))
+            let protocol = ProtocolDetect.fromUrl trimmed
+            let id = TaskId.create ()
+            let fileName = FileNames.fromUrl trimmed
+            let dest = FileNames.uniquePath (Path.Combine(saveDir, fileName))
 
-        let progress =
-            match FileNames.magnetSize trimmed with
-            | Some n -> { Progress.empty with Total = Some n }
-            | None -> Progress.empty
+            let progress =
+                match FileNames.magnetSize trimmed with
+                | Some n -> { Progress.empty with Total = Some n }
+                | None -> Progress.empty
 
-        let info =
-            { Id = id
-              Url = trimmed
-              FileName = Path.GetFileName dest
-              SavePath = dest
-              Protocol = protocol
-              State = Running
-              Progress = progress
-              Error = None
-              CreatedAt = DateTimeOffset.Now }
+            let startNow =
+                lock scheduler (fun () -> runningCount () < max 1 current.MaxConcurrentTasks)
 
-        persist info
+            let info =
+                { Id = id
+                  Url = trimmed
+                  FileName = Path.GetFileName dest
+                  SavePath = dest
+                  Protocol = protocol
+                  State = if startNow then Running else Queued
+                  Progress = progress
+                  Error = None
+                  CreatedAt = DateTimeOffset.Now }
 
-        let rt =
-            { Info = info
-              Cts = new CancellationTokenSource()
-              Run = Task.CompletedTask
-              Pausing = false
-              Removed = false
-              Bytes = ref 0L
-              Speed = Speedometer() }
+            persist info
 
-        tasks[id] <- rt
-        emit (TaskAdded info)
-        this.Launch rt
-        info
+            let rt =
+                { Info = info
+                  Cts = new CancellationTokenSource()
+                  Run = Task.CompletedTask
+                  Pausing = false
+                  Removed = false
+                  Bytes = ref 0L
+                  Speed = Speedometer() }
+
+            tasks[id] <- rt
+            emit (TaskAdded info)
+
+            if startNow then
+                this.Launch rt
+            else
+                publish rt
+
+            rt.Info
 
     member this.Pause(id: TaskId) =
         match tasks.TryGetValue id with
@@ -315,12 +387,16 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                 rt.Cts.Cancel()
             with _ ->
                 ()
+        | true, rt when rt.Info.State = Queued ->
+            withInfo rt (fun info -> { info with State = Paused })
+            publish rt
         | _ -> ()
 
     member this.Resume(id: TaskId) =
         match tasks.TryGetValue id with
         | false, _ -> ()
-        | true, rt when rt.Info.State = Paused || rt.Info.State = Failed -> this.Launch rt
+        | true, rt when rt.Info.State = Paused || rt.Info.State = Failed || rt.Info.State = Queued ->
+            this.Launch rt
         | _ -> ()
 
     member this.Cancel(id: TaskId) =
@@ -337,6 +413,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
             if not rt.Removed && rt.Info.State <> Running then
                 withInfo rt (fun info -> { info with State = Canceled })
                 publish rt
+                this.TryStartQueued()
 
     member this.Remove(id: TaskId, deleteFile: bool) =
         match tasks.TryGetValue id with
@@ -353,17 +430,32 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
             tasks.TryRemove id |> ignore
             store.Delete id
 
-            if deleteFile && File.Exists rt.Info.SavePath then
-                try
-                    File.Delete rt.Info.SavePath
-                with _ ->
-                    ()
+            if deleteFile then
+                deleteSaved rt.Info.SavePath
 
             emit (TaskRemoved id)
+            this.TryStartQueued()
 
-    member _.UpdateSettings(next: EngineSettings) =
-        current <- next
-        limiter.SetLimit next.SpeedLimitBytesPerSecond
+    member this.PauseAll() =
+        for rt in tasks.Values do
+            this.Pause rt.Info.Id
+
+    member this.ResumeAll() =
+        for rt in tasks.Values do
+            match rt.Info.State with
+            | Paused
+            | Failed -> this.Resume rt.Info.Id
+            | _ -> ()
+
+    member this.ClearCompleted() =
+        for info in this.Snapshot() do
+            if info.State = Completed then
+                this.Remove(info.Id, false)
+
+    member this.UpdateSettings(next: EngineSettings) =
+        current <- EngineSettings.clamp next
+        limiter.SetLimit current.SpeedLimitBytesPerSecond
+        this.TryStartQueued()
 
     member _.Dispose() =
         for rt in tasks.Values do
