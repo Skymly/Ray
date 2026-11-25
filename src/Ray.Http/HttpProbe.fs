@@ -47,17 +47,19 @@ module HttpProbe =
         }
 
         let! first = tryOnce true
-        use resp =
+
+        let! chosen =
             if
                 first.StatusCode = HttpStatusCode.Forbidden
                 || first.StatusCode = HttpStatusCode.MethodNotAllowed
                 || int first.StatusCode = 416
             then
                 first.Dispose()
-                let fallback = (tryOnce false).GetAwaiter().GetResult()
-                fallback
+                tryOnce false
             else
-                first
+                Task.FromResult first
+
+        use resp = chosen
 
         if int resp.StatusCode >= 400 then
             failwith $"HTTP {int resp.StatusCode} {resp.ReasonPhrase}"
@@ -93,7 +95,6 @@ module HttpProbe =
             | None, _, Some n when n > 1L && resp.StatusCode <> HttpStatusCode.PartialContent -> Some n
             | _ -> None
 
-        // If the server ignored Range and sent 200 with a large body, ranges are not usable.
         let rangesOk =
             acceptRanges
             && resp.StatusCode = HttpStatusCode.PartialContent
