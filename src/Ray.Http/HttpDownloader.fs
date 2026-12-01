@@ -13,10 +13,10 @@ open Ray.Engine
 module HttpDownload =
     let private bufferSize = 128 * 1024
 
-    let fetchBytes (http: HttpClient) (limiter: BandwidthLimiter) (sink: ISessionSink) (uri: Uri) (ct: CancellationToken) = task {
-        use req = new HttpRequestMessage(HttpMethod.Get, uri)
-        use! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
-        resp.EnsureSuccessStatusCode() |> ignore
+    let fetchBytes (transport: RequestTransport) (allowSensitive: bool) (limiter: BandwidthLimiter) (sink: ISessionSink) (uri: Uri) (ct: CancellationToken) = task {
+        let! result = transport.Get(uri, None, ct, allowSensitive = allowSensitive)
+        use resp = result.Response
+        DownloadResponse.ensureSuccess resp
         use! stream = resp.Content.ReadAsStreamAsync ct
         use ms = new IO.MemoryStream()
         let buffer = ArrayPool<byte>.Shared.Rent bufferSize
@@ -76,7 +76,7 @@ module HttpDownload =
 
                 match maxBytes with
                 | Some expected when written <> expected ->
-                    failwith $"短读: {written}/{expected} @ {offset}"
+                    raise (RequestFailure($"下载数据不足（收到 {written} 字节，应为 {expected} 字节）", true))
                 | _ -> ()
 
                 return written
@@ -85,8 +85,8 @@ module HttpDownload =
         }
 
     let private downloadRange
-        (http: HttpClient)
-        (uri: Uri)
+        (transport: RequestTransport)
+        (probe: ProbeResult)
         (chunk: Chunks.Chunk)
         (writer: DiskWriter)
         (limiter: BandwidthLimiter)
@@ -94,26 +94,26 @@ module HttpDownload =
         (ct: CancellationToken)
         =
         task {
-            use req = new HttpRequestMessage(HttpMethod.Get, uri)
             let last = chunk.Offset + chunk.Length - 1L
-            req.Headers.Range <- Headers.RangeHeaderValue(chunk.Offset, last)
-            use! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
+            let range = Headers.RangeHeaderValue(chunk.Offset, last)
+            let! result = transport.Get(probe.Uri, Some range, ct, allowSensitive = probe.CanSendSensitive)
+            use resp = result.Response
+            DownloadResponse.ensureSuccess resp
 
             if resp.StatusCode <> HttpStatusCode.PartialContent then
                 if resp.StatusCode = HttpStatusCode.OK && chunk.Offset = 0L then
                     ()
                 else
-                    failwith $"Range 未被接受: HTTP {int resp.StatusCode}"
+                    raise (RequestFailure($"服务器未接受分段请求（HTTP {int resp.StatusCode}）", false))
 
-            resp.EnsureSuccessStatusCode() |> ignore
             use! stream = resp.Content.ReadAsStreamAsync ct
             let! _ = copyToWriter stream writer chunk.Offset (Some chunk.Length) limiter sink ct
             return ()
         }
 
     let private downloadSingle
-        (http: HttpClient)
-        (uri: Uri)
+        (transport: RequestTransport)
+        (probe: ProbeResult)
         (resumeFrom: int64)
         (writer: DiskWriter)
         (limiter: BandwidthLimiter)
@@ -121,12 +121,12 @@ module HttpDownload =
         (ct: CancellationToken)
         =
         task {
-            use req = new HttpRequestMessage(HttpMethod.Get, uri)
+            let range =
+                if resumeFrom > 0L then Some(Headers.RangeHeaderValue(resumeFrom, Nullable())) else None
 
-            if resumeFrom > 0L then
-                req.Headers.Range <- Headers.RangeHeaderValue(resumeFrom, Nullable())
-
-            use! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
+            let! result = transport.Get(probe.Uri, range, ct, allowSensitive = probe.CanSendSensitive)
+            use resp = result.Response
+            DownloadResponse.ensureSuccess resp
 
             let offset =
                 if resumeFrom > 0L && resp.StatusCode <> HttpStatusCode.PartialContent then
@@ -134,7 +134,6 @@ module HttpDownload =
                 else
                     resumeFrom
 
-            resp.EnsureSuccessStatusCode() |> ignore
             use! stream = resp.Content.ReadAsStreamAsync ct
             let! _ = copyToWriter stream writer offset None limiter sink ct
             return ()
@@ -142,8 +141,9 @@ module HttpDownload =
 
     let start (ctx: SessionContext) : Task =
         task {
+            use transport = RequestTransport.Create(ctx.Http, ctx.Info.Url, ctx.RequestContext)
             let! probe =
-                HttpProbe.retry ctx.Settings.MaxRetries (fun ct -> HttpProbe.probe ctx.Http ctx.Info.Url ct) ctx.Ct
+                HttpProbe.retry ctx.Settings.MaxRetries (HttpProbe.probeWith transport) ctx.Ct
 
             let destDir = IO.Path.GetDirectoryName ctx.Info.SavePath
 
@@ -151,7 +151,7 @@ module HttpDownload =
                 let candidate = IO.Path.Combine(destDir, probe.FileName)
                 let existingChunks = ctx.Store.LoadChunks ctx.Info.Id
 
-                if IO.File.Exists ctx.Info.SavePath || not existingChunks.IsEmpty then
+                if ctx.FileNameOverride.IsSome || IO.File.Exists ctx.Info.SavePath || not existingChunks.IsEmpty then
                     ctx.Info.SavePath
                 else
                     FileNames.uniquePath candidate
@@ -227,7 +227,7 @@ module HttpDownload =
                                                 HttpProbe.retry
                                                     ctx.Settings.MaxRetries
                                                     (fun ct ->
-                                                        downloadRange ctx.Http probe.Uri chunk writer ctx.Limiter ctx.Sink ct)
+                                                        downloadRange transport probe chunk writer ctx.Limiter ctx.Sink ct)
                                                     ctx.Ct
 
                                             ctx.Store.SetChunkCompleted(ctx.Info.Id, chunk.Index)
@@ -243,7 +243,7 @@ module HttpDownload =
                     do! Task.WhenAll workers
 
                     if remaining <> 0 then
-                        failwith "分块未全部完成"
+                        raise (RequestFailure("分块未全部完成", true))
             | _ ->
                 use writer = new DiskWriter(dest, probe.Total)
                 ctx.Sink.SetConnections 1
@@ -255,8 +255,8 @@ module HttpDownload =
                             ctx.Settings.MaxRetries
                             (fun ct ->
                                 downloadSingle
-                                    ctx.Http
-                                    probe.Uri
+                                    transport
+                                    probe
                                     ctx.Info.Progress.Downloaded
                                     writer
                                     ctx.Limiter

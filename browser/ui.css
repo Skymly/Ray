@@ -1,0 +1,42 @@
+:root {
+  color-scheme: light dark;
+  font: 14px/1.5 system-ui, sans-serif;
+  --bg: #f7f8fc;
+  --surface: #fff;
+  --text: #1b2435;
+  --muted: #535d6f;
+  --line: #dbe1eb;
+  --warning: #913512;
+  --accent: #2255b4;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #171c28; --surface: #202838; --text: #e8eefb; --muted: #aab6ce; --line: #3b4964; --warning: #ffb796; --accent: #285bbd; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+body.popup { width: 365px; padding: 16px; }
+body.options { padding: 32px 16px; }
+main { max-width: 560px; margin: 0 auto; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+h1 { font-size: 20px; margin: 0; }
+button, select, input { font: inherit; }
+button { border: 1px solid var(--accent); border-radius: 7px; background: var(--accent); color: #fff; padding: 6px 10px; cursor: pointer; }
+button.secondary { background: var(--surface); color: var(--text); border-color: var(--line); }
+button:disabled { opacity: .64; cursor: default; }
+input[type=text], input[type=password], select { border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--surface); color: var(--text); min-width: 0; }
+input[type=text], input[type=password] { width: 100%; }
+input[type=checkbox] { accent-color: var(--accent); }
+small { color: var(--muted); }
+form { display: grid; gap: 8px; margin-top: 20px; }
+form label:not(.toggle) { margin-top: 14px; font-weight: 600; }
+.toggle { display: flex; align-items: center; gap: 6px; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.controls select { flex: 1; }
+.video { display: grid; gap: 3px; margin-top: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
+.video strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.video details { color: var(--muted); margin-top: 3px; }
+.video details input { margin-top: 6px; }
+.feedback, #status { margin: 3px 0 0; color: var(--muted); }
+p:empty { display: none; }
+.notice { color: var(--warning); }
+[hidden] { display: none !important; }

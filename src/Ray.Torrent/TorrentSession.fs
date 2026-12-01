@@ -345,7 +345,7 @@ module TorrentDownload =
             let mutable manager = added
             addTrackers manager
 
-            try
+            let download () = task {
                 do! ensureStarted manager
 
                 try
@@ -389,13 +389,26 @@ module TorrentDownload =
                     ctx.Sink.SetRate 0L
                 else
                     ctx.Ct.ThrowIfCancellationRequested()
-            finally
-                // PauseAsync is a no-op in MetadataMode. Stop so delete/pause
-                // actually ends a magnet still fetching metadata.
-                if ctx.Ct.IsCancellationRequested then
-                    try
-                        manager.StopAsync(TimeSpan.FromSeconds 2.0) |> ignore
-                    with _ ->
-                        ()
+            }
+
+            let! outcome = task {
+                try
+                    do! download ()
+                    return Ok ()
+                with ex ->
+                    return Result.Error ex
+            }
+
+            // PauseAsync is a no-op in MetadataMode. Wait for StopAsync before
+            // releasing the scheduler slot or allowing the same torrent to resume.
+            if ctx.Ct.IsCancellationRequested then
+                try
+                    do! manager.StopAsync(TimeSpan.FromSeconds 2.0)
+                with _ ->
+                    ()
+
+            match outcome with
+            | Ok () -> ()
+            | Result.Error ex -> Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
         }
         :> Task

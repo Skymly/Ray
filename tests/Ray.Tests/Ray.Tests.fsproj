@@ -5,6 +5,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="CoreTests.fs" />
+    <Compile Include="BrowserBridgeTests.fs" />
+    <Compile Include="QueueUiTests.fs" />
     <Compile Include="PlaylistTests.fs" />
     <Compile Include="HttpTests.fs" />
     <Compile Include="EngineTests.fs" />
@@ -14,6 +16,7 @@
     <Compile Include="MagnetMetadataTests.fs" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="Avalonia.Headless" Version="12.1.2" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.0.2">
@@ -22,7 +25,9 @@
     </PackageReference>
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Ray.App\Ray.App.fsproj" />
     <ProjectReference Include="..\..\src\Ray.Core\Ray.Core.fsproj" />
+    <ProjectReference Include="..\..\src\Ray.Browser\Ray.Browser.fsproj" />
     <ProjectReference Include="..\..\src\Ray.Engine\Ray.Engine.fsproj" />
     <ProjectReference Include="..\..\src\Ray.Http\Ray.Http.fsproj" />
     <ProjectReference Include="..\..\src\Ray.Hls\Ray.Hls.fsproj" />

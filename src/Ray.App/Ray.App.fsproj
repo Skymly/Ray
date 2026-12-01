@@ -13,8 +13,10 @@
     <Description>HTTP / HLS / BitTorrent 下载器</Description>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\Ray.Browser\Ray.Browser.fsproj" />
     <Compile Include="Shell.fs" />
     <Compile Include="Main.fs" />
+    <Compile Include="BrowserInbox.fs" />
     <Compile Include="App.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

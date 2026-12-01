@@ -73,3 +73,12 @@ a.ts
     match Playlist.parse text baseUri with
     | Ok(Media m) -> Assert.False m.Ended
     | other -> failwith $"unexpected {other}"
+
+[<Theory>]
+[<InlineData("#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,KEYFORMAT=\"com.apple.streamingkeydelivery\",URI=\"skd://key\"")>]
+[<InlineData("#EXT-X-KEY:METHOD=AES-128,KEYFORMAT=\"com.example.drm\",URI=\"key.bin\"")>]
+let ``reject unsupported HLS encryption at either manifest level`` keyTag =
+    let text = $"#EXTM3U\n{keyTag}\n#EXTINF:4,\nsegment.ts\n#EXT-X-ENDLIST"
+    match Playlist.parse text baseUri with
+    | Error _ -> ()
+    | Ok _ -> failwith "unsupported encryption was accepted"

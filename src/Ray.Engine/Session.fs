@@ -16,6 +16,8 @@ type ISessionSink =
 
 type SessionContext =
     { Info: TaskInfo
+      RequestContext: RequestContext
+      FileNameOverride: string option
       Settings: EngineSettings
       Store: TaskStore
       Http: HttpClient

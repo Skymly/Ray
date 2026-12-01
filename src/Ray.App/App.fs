@@ -1,8 +1,6 @@
 namespace Ray.App
 
 open System
-open System.Net
-open System.Net.Http
 open Avalonia
 open Avalonia.Controls
 open Avalonia.Controls.ApplicationLifetimes
@@ -136,20 +134,7 @@ type MainWindow(manager: DownloadManager, saveSettings: EngineSettings -> unit) 
 type App() =
     inherit Application()
 
-    let httpHandler =
-        new SocketsHttpHandler(
-            EnableMultipleHttp2Connections = true,
-            PooledConnectionLifetime = TimeSpan.FromMinutes 5.0,
-            PooledConnectionIdleTimeout = TimeSpan.FromMinutes 2.0,
-            MaxConnectionsPerServer = 32,
-            AutomaticDecompression = DecompressionMethods.All
-        )
-
-    let http = new HttpClient(httpHandler, true)
-
-    do
-        http.Timeout <- Threading.Timeout.InfiniteTimeSpan
-        http.DefaultRequestHeaders.UserAgent.ParseAdd "Ray/1.0"
+    let http = RequestTransport.CreateClient()
 
     let appData = EngineSettings.appDataDirectory ()
     let settings = SettingsStore.load ()
@@ -173,7 +158,15 @@ type App() =
         | :? IClassicDesktopStyleApplicationLifetime as desktop ->
             desktop.MainWindow <- MainWindow(manager, SettingsStore.save)
 
+            let bridgeCancellation = new Threading.CancellationTokenSource()
+            let bridge =
+                Threading.Tasks.Task.Run(Func<Threading.Tasks.Task>(fun () ->
+                    BrowserInbox.start appData manager http bridgeCancellation.Token))
+
             desktop.ShutdownRequested.Add(fun _ ->
+                bridgeCancellation.Cancel()
+                try bridge.GetAwaiter().GetResult() with _ -> ()
+                bridgeCancellation.Dispose()
                 SettingsStore.save manager.Settings
                 (manager :> IDisposable).Dispose()
                 torrentEngine.Dispose()

@@ -114,10 +114,11 @@ module EngineSettings =
           SpeedLimitBytesPerSecond = None }
 
     let appDataDirectory () =
-        let root =
-            Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData
-
-        IO.Path.Combine(root, "Ray")
+        match Environment.GetEnvironmentVariable "RAY_DATA_DIRECTORY" with
+        | path when not (String.IsNullOrWhiteSpace path) -> IO.Path.GetFullPath path
+        | _ ->
+            let root = Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData
+            IO.Path.Combine(root, "Ray")
 
     let clamp (settings: EngineSettings) =
         { settings with

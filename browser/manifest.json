@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Ray 下载助手",
+  "description": "将下载链接和网页视频交给 Ray 下载器。",
+  "version": "1.0.0",
+  "minimum_chrome_version": "116",
+  "incognito": "not_allowed",
+  "permissions": ["contextMenus", "cookies", "downloads", "nativeMessaging", "notifications", "scripting", "storage", "webRequest"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "worker.mjs", "type": "module" },
+  "action": { "default_title": "Ray 下载助手", "default_popup": "popup.html" },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "icons": { "48": "icon.png" }
+}

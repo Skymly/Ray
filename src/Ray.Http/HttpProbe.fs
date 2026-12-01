@@ -9,6 +9,7 @@ open Ray.Core
 
 type ProbeResult =
     { Uri: Uri
+      CanSendSensitive: bool
       FileName: string
       Total: int64 option
       AcceptRanges: bool }
@@ -35,40 +36,22 @@ module HttpProbe =
         | Some name -> FileNames.sanitize name
         | None -> FileNames.fromUrl (string uri)
 
-    let probe (http: HttpClient) (url: string) (ct: CancellationToken) = task {
-        let tryOnce (withRange: bool) = task {
-            use req = new HttpRequestMessage(HttpMethod.Get, url)
-
-            if withRange then
-                req.Headers.Range <- Headers.RangeHeaderValue(0L, 0L)
-
-            let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
-            return resp
-        }
-
-        let! first = tryOnce true
+    let probeWith (transport: RequestTransport) (ct: CancellationToken) = task {
+        let! first = transport.Get(transport.Origin, Some(Headers.RangeHeaderValue(0L, 0L)), ct)
 
         let! chosen =
             if
-                first.StatusCode = HttpStatusCode.Forbidden
-                || first.StatusCode = HttpStatusCode.MethodNotAllowed
-                || int first.StatusCode = 416
+                first.Response.StatusCode = HttpStatusCode.Forbidden
+                || first.Response.StatusCode = HttpStatusCode.MethodNotAllowed
+                || int first.Response.StatusCode = 416
             then
-                first.Dispose()
-                tryOnce false
+                first.Response.Dispose()
+                transport.Get(transport.Origin, None, ct)
             else
                 Task.FromResult first
 
-        use resp = chosen
-
-        if int resp.StatusCode >= 400 then
-            failwith $"HTTP {int resp.StatusCode} {resp.ReasonPhrase}"
-
-        let finalUri =
-            match resp.RequestMessage with
-            | null -> Uri url
-            | msg when isNull msg.RequestUri -> Uri url
-            | msg -> msg.RequestUri
+        use resp = chosen.Response
+        DownloadResponse.ensureSuccess resp
 
         let contentRange = resp.Content.Headers.ContentRange
 
@@ -101,14 +84,21 @@ module HttpProbe =
             && total.IsSome
 
         return
-            { Uri = finalUri
-              FileName = fileNameFrom resp finalUri
+            { Uri = chosen.Uri
+              CanSendSensitive = chosen.CanSendSensitive
+              FileName = fileNameFrom resp chosen.Uri
               Total = total
               AcceptRanges = rangesOk }
     }
 
+    let probe (http: HttpClient) (url: string) (ct: CancellationToken) = task {
+        use transport = RequestTransport.Create(http, url, RequestContext.empty)
+        return! probeWith transport ct
+    }
+
     let isTransient (ex: exn) =
         match ex with
+        | RequestFailure(_, retryable) -> retryable
         | :? OperationCanceledException -> false
         | :? HttpRequestException as h ->
             if h.StatusCode.HasValue then

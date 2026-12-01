@@ -5,6 +5,8 @@ Windows 优先的高性能下载器。F# + Avalonia，引擎支持：
 - HTTP(S) 分块续传
 - HLS VOD（m3u8）
 - BitTorrent / Magnet
+- Chrome / Edge 下载接管、右键发送和网页视频发现
+- 持久化下载队列、定时启停和周期下载
 
 UI 使用 FuncUI + Elmish。
 
@@ -15,6 +17,9 @@ src/Ray.Http      Range 分块
 src/Ray.Hls       m3u8（VOD）
 src/Ray.Torrent   MonoTorrent 适配
 src/Ray.App       主窗口
+src/Ray.Browser   浏览器桥接协议和本机 IPC
+src/Ray.Browser.Host  Chrome / Edge Native Messaging 主机
+browser           Chrome / Edge Manifest V3 扩展
 ```
 
 ## 运行
@@ -26,6 +31,8 @@ dotnet test
 dotnet run --project src/Ray.App
 ```
 
+扩展测试需要 Node.js 20 或更新版本。在仓库根目录运行 `node --test browser/tests/*.test.mjs`。
+
 ## 使用
 
 - 粘贴 HTTP / m3u8 / magnet 链接，或点「种子」选择 `.torrent`
@@ -33,6 +40,8 @@ dotnet run --project src/Ray.App
 - 任务可暂停、继续、打开文件、在资源管理器中显示
 - 删除时可选择只移除记录，或连同已下载文件一起删除
 - 设置里可调同时下载数、每任务连接数、速度上限
+- Chrome / Edge 的安装、接管规则、视频清晰度和人工验收，见 [浏览器集成](docs/browser-and-queues.md#浏览器集成)
+- 「仅添加」、自定义队列、计划和任务代理，见 [队列与请求参数](docs/browser-and-queues.md#请求参数)
 
 任务状态存在 `%LOCALAPPDATA%\Ray\ray.db`，设置存在 `%LOCALAPPDATA%\Ray\settings.json`。默认下载目录是 `~/Downloads/Ray`。崩溃日志写在 `%LOCALAPPDATA%\Ray\crash.log`。
 
@@ -40,6 +49,7 @@ dotnet run --project src/Ray.App
 
 ```bash
 dotnet publish src/Ray.App -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o artifacts/Ray
+dotnet publish src/Ray.Browser.Host -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o artifacts/Ray.Browser.Host
 ```
 
-产物在 `artifacts/Ray/Ray.exe`。
+桌面端产物为 `artifacts/Ray/Ray.App.exe`。启用浏览器集成还需 `artifacts/Ray.Browser.Host/Ray.Browser.Host.exe` 和 `browser/` 扩展目录。

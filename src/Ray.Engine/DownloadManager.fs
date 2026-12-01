@@ -2,11 +2,13 @@ namespace Ray.Engine
 
 open System
 open System.Collections.Concurrent
+open System.Collections.Generic
 open System.Diagnostics
 open System.IO
 open System.Net.Http
 open System.Threading
 open System.Threading.Tasks
+open Microsoft.Data.Sqlite
 open Ray.Core
 
 type private Speedometer() =
@@ -52,32 +54,50 @@ type private Speedometer() =
 
 type private Runtime =
     { mutable Info: TaskInfo
+      mutable Membership: QueueMembership
+      RequestContext: RequestContext
+      FileNameOverride: string option
+      ContextError: string option
       mutable Cts: CancellationTokenSource
       mutable Run: Task
-      mutable Pausing: bool
+      mutable StopAs: TaskState option
       mutable Removed: bool
+      mutable DeleteFile: bool
       Bytes: int64 ref
       Speed: Speedometer }
 
-type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClient) =
+type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClient, ?timeProvider: TimeProvider) =
     let handlers = ConcurrentDictionary<Protocol, ProtocolHandler>()
-    let tasks = ConcurrentDictionary<TaskId, Runtime>()
+    let tasks = Dictionary<TaskId, Runtime>()
+    let active = Dictionary<TaskId, Runtime>()
     let events = Event<EngineEvent>()
+    let queueChanged = Event<unit>()
     let limiter = BandwidthLimiter()
     let gate = new SemaphoreSlim(max 1 settings.GlobalConnections, max 1 settings.GlobalConnections)
     let scheduler = obj ()
+    let clock = defaultArg timeProvider TimeProvider.System
+    let queueStore = new QueueStore(store.DatabasePath)
+    let queues = Dictionary<Guid, QueueDefinition>()
+    let mutable timer: ITimer option = None
+    let mutable loaded = false
+    let mutable closing = false
     let mutable current = EngineSettings.clamp settings
 
-    do limiter.SetLimit current.SpeedLimitBytesPerSecond
+    do
+        limiter.SetLimit current.SpeedLimitBytesPerSecond
+        for definition in queueStore.LoadQueues() do
+            queues.Add(definition.Queue.Id, definition)
 
     let emit evt = events.Trigger evt
 
     let persist (info: TaskInfo) = store.Upsert info
 
     let publish (rt: Runtime) =
-        if not rt.Removed then
-            persist rt.Info
-            emit (TaskUpdated rt.Info)
+        lock scheduler (fun () ->
+            if not rt.Removed then
+                let info = rt.Info
+                persist { info with State = defaultArg rt.StopAs info.State }
+                emit (TaskUpdated info))
 
     let withInfo (rt: Runtime) (f: TaskInfo -> TaskInfo) =
         lock rt (fun () -> rt.Info <- f rt.Info)
@@ -158,314 +178,543 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                         BytesPerSecond = 0L
                         Connections = 0 } })
 
-    let runningCount () =
-        tasks.Values
-        |> Seq.filter (fun rt -> not rt.Removed && rt.Info.State = Running)
-        |> Seq.length
+    let makeRuntime info membership requestContext fileNameOverride contextError =
+        { Info = info
+          Membership = membership
+          RequestContext = requestContext
+          FileNameOverride = fileNameOverride
+          ContextError = contextError
+          Cts = null
+          Run = Task.CompletedTask
+          StopAs = None
+          Removed = false
+          DeleteFile = false
+          Bytes = ref info.Progress.Downloaded
+          Speed = Speedometer() }
 
     let sameUrl (left: string) (right: string) =
-        String.Equals(left.Trim(), right.Trim(), StringComparison.OrdinalIgnoreCase)
+        match Uri.TryCreate(left, UriKind.Absolute), Uri.TryCreate(right, UriKind.Absolute) with
+        | (true, a), (true, b) when a.Scheme = Uri.UriSchemeHttp || a.Scheme = Uri.UriSchemeHttps -> a.Equals b
+        | _ -> String.Equals(left, right, StringComparison.OrdinalIgnoreCase)
 
-    let findDuplicate (url: string) =
+    let findDuplicate (url: string) (context: RequestContext) =
         tasks.Values
-        |> Seq.map (fun rt -> rt.Info)
-        |> Seq.tryFind (fun info ->
-            sameUrl info.Url url
-            && info.State <> Completed
-            && info.State <> Canceled)
+        |> Seq.tryFind (fun rt ->
+            sameUrl rt.Info.Url url
+            && String.Equals(rt.RequestContext.HlsVariantUrl, context.HlsVariantUrl, StringComparison.Ordinal)
+            && rt.Info.State <> Completed
+            && rt.Info.State <> Canceled)
 
     let deleteSaved (path: string) =
         try
-            if String.IsNullOrWhiteSpace path then
-                ()
-            elif File.Exists path then
+            if File.Exists path then
                 File.Delete path
             elif Directory.Exists path then
                 Directory.Delete(path, true)
         with _ ->
             ()
 
+    let queueDefinition queueId =
+        match queues.TryGetValue queueId with
+        | true, definition -> definition
+        | _ -> invalidArg "queueId" "下载队列不存在"
+
+    let runtimesIn queueId =
+        tasks.Values
+        |> Seq.filter (fun rt -> rt.Membership.QueueId = queueId)
+        |> Seq.sortBy (fun rt -> rt.Membership.Position)
+
+    let nextPosition queueId =
+        runtimesIn queueId
+        |> Seq.fold (fun position rt -> max position rt.Membership.Position) 0L
+        |> (+) 1L
+
+    let saveQueueChanges definition (updates: (Runtime * QueueMembership) list) (resetTasks: (Runtime * TaskInfo) list) =
+        queueStore.Save(definition, updates |> List.map (fun (rt, m) -> rt.Info.Id, m), resetTasks = (resetTasks |> List.map snd))
+        definition |> Option.iter (fun value -> queues[value.Queue.Id] <- value)
+        for rt, membership in updates do
+            rt.Membership <- membership
+        for rt, info in resetTasks do
+            rt.Speed.Reset()
+            Interlocked.Exchange(rt.Bytes, 0L) |> ignore
+            withInfo rt (fun _ -> info)
+            emit (TaskUpdated info)
+
+    let saveQueueAndMemberships definition updates =
+        saveQueueChanges definition updates []
+
+    let stopRun (rt: Runtime) state =
+        if not rt.Removed && state <> Queued then persist { rt.Info with State = state }
+        rt.StopAs <- Some state
+        rt.Cts.CancelAsync() |> ignore
+
+    let isBusy (error: SqliteException) =
+        error.SqliteErrorCode = 5 || error.SqliteErrorCode = 6
+
+    let safeError protocol (error: exn) =
+        match error with
+        | RequestFailure(message, _) -> message
+        | _ when protocol = Torrent -> error.Message
+        | _ -> "下载失败。请检查资源是否可用、网络连接和任务的请求配置。"
+
+    let reservedPaths () =
+        Seq.append tasks.Values active.Values
+        |> Seq.map (fun rt -> rt.Info.SavePath)
+        |> fun paths -> HashSet<string>(paths, StringComparer.OrdinalIgnoreCase)
+
+    let reservePath (reserved: HashSet<string>) (saveDir: string) (fileName: string) =
+        let stem = Path.GetFileNameWithoutExtension fileName
+        let ext = Path.GetExtension fileName
+
+        let rec choose n =
+            let name = if n = 0 then fileName else $"{stem} ({n}){ext}"
+            let candidate = Path.Combine(saveDir, name)
+            if reserved.Contains candidate || File.Exists candidate || Directory.Exists candidate then choose (n + 1)
+            else candidate
+
+        let chosen = choose 0
+        reserved.Add chosen |> ignore
+        chosen
+
     member _.Settings = current
 
     member _.Events = events.Publish
+
+    member _.QueueChanged = queueChanged.Publish
 
     member _.Register(protocol: Protocol, handler: ProtocolHandler) =
         handlers[protocol] <- handler
 
     member _.Snapshot() =
-        tasks.Values
-        |> Seq.map (fun r -> r.Info)
-        |> Seq.sortBy (fun t -> t.CreatedAt)
-        |> Seq.toList
+        lock scheduler (fun () ->
+            tasks.Values
+            |> Seq.map (fun r -> r.Info)
+            |> Seq.sortBy (fun t -> t.CreatedAt)
+            |> Seq.toList)
+
+    member _.Queues() =
+        lock scheduler (fun () ->
+            queues.Values
+            |> Seq.map _.Queue
+            |> Seq.sortBy (fun q -> q.Id <> DownloadQueue.DefaultId, q.Name)
+            |> Seq.toList)
+
+    member _.QueueOf(id: TaskId) =
+        lock scheduler (fun () ->
+            match tasks.TryGetValue id with
+            | true, rt -> rt.Membership.QueueId
+            | _ -> DownloadQueue.DefaultId)
+
+    member _.QueueTasks(queueId: Guid) =
+        lock scheduler (fun () ->
+            runtimesIn queueId |> Seq.map _.Info |> Seq.toList)
+
+    member _.CreateQueue(name: string) =
+        lock scheduler (fun () ->
+            let queueName = if isNull name then "" else name.Trim()
+            if queueName.Length < 1 || queueName.Length > 80 then
+                invalidArg "name" "队列名称需要包含 1–80 个字符"
+
+            if queues.Values |> Seq.exists (fun q -> String.Equals(q.Queue.Name, queueName, StringComparison.OrdinalIgnoreCase)) then
+                invalidArg "name" "已存在同名队列"
+
+            let queue = { Id = Guid.NewGuid(); Name = queueName; IsRunning = false; Plan = None }
+            saveQueueAndMemberships (Some { Queue = queue; EvaluatedThrough = None }) []
+            queueChanged.Trigger()
+            queue)
+
+    member _.MoveInQueue(id: TaskId, offset: int) =
+        lock scheduler (fun () ->
+            match tasks.TryGetValue id with
+            | true, rt when offset = -1 || offset = 1 ->
+                let ordered = runtimesIn rt.Membership.QueueId |> Seq.toArray
+                let index = ordered |> Array.findIndex (fun item -> item.Info.Id = id)
+                let target = index + offset
+                if target >= 0 && target < ordered.Length then
+                    let other = ordered[target]
+                    saveQueueAndMemberships None
+                        [ rt, { rt.Membership with Position = other.Membership.Position }
+                          other, { other.Membership with Position = rt.Membership.Position } ]
+                    queueChanged.Trigger()
+            | _ -> ())
+
+    member private _.ApplyQueueRunning(definition: QueueDefinition, running: bool, redownload: bool) =
+        let queueId = definition.Queue.Id
+        let members = runtimesIn queueId |> Seq.toList
+        let reserved = lazy (reservedPaths ())
+        let changes =
+            members
+            |> List.map (fun rt ->
+                let membership =
+                    { rt.Membership with
+                        Held = rt.Membership.Held && not running
+                        ManualRun = false }
+
+                if redownload && rt.Info.State = Completed && rt.Info.Protocol <> Torrent then
+                    let baseName =
+                        membership.RepeatFileName
+                        |> Option.orElse rt.FileNameOverride
+                        |> Option.defaultValue rt.Info.FileName
+                        |> FileNames.sanitize
+                    let saveDirectory = Path.GetDirectoryName rt.Info.SavePath
+                    let saveDirectory = if String.IsNullOrEmpty saveDirectory then current.SaveDirectory else saveDirectory
+                    let nextPath = reservePath reserved.Value saveDirectory baseName
+
+                    rt, { membership with RepeatFileName = Some baseName },
+                        Some { rt.Info with
+                                   FileName = Path.GetFileName nextPath
+                                   SavePath = nextPath
+                                   State = Queued
+                                   Progress = Progress.empty
+                                   Error = None }
+                else
+                    rt, membership, None)
+
+        let updates =
+            changes |> List.choose (fun (rt, next, _) -> if next = rt.Membership then None else Some(rt, next))
+        let resets = changes |> List.choose (fun (rt, _, reset) -> reset |> Option.map (fun info -> rt, info))
+        saveQueueChanges (Some { definition with Queue = { definition.Queue with IsRunning = running } }) updates resets
+
+        if not running then
+            for rt in members do
+                if rt.Info.State = Running && rt.StopAs.IsNone then
+                    stopRun rt Queued
+
+        queueChanged.Trigger()
+
+    member this.SetQueueRunning(queueId: Guid, running: bool) =
+        lock scheduler (fun () ->
+            this.ApplyQueueRunning(queueDefinition queueId, running, false)
+            this.TryStartQueued())
+
+    member _.SetQueuePlan(queueId: Guid, plan: QueuePlan option) =
+        lock scheduler (fun () ->
+            plan |> Option.iter QueueSchedule.validate
+            let definition = queueDefinition queueId
+            let through = plan |> Option.map (fun _ -> clock.GetUtcNow())
+            saveQueueAndMemberships (Some { Queue = { definition.Queue with Plan = plan }; EvaluatedThrough = through }) []
+            queueChanged.Trigger())
+
+    member private this.EvaluateSchedules(resuming: bool) =
+        let now = clock.GetUtcNow()
+        for definition in queues.Values |> Seq.toArray do
+            match definition.Queue.Plan, definition.EvaluatedThrough with
+            | Some plan, Some through ->
+                let start = QueueSchedule.due now through plan.StartAt plan.RepeatEvery
+                let stop = plan.StopAt |> Option.bind (fun time -> QueueSchedule.due now through time plan.RepeatEvery)
+
+                let action =
+                    match start, stop with
+                    | _, Some _ when resuming -> Some false
+                    | Some time, Some stopTime -> Some(time > stopTime)
+                    | Some _, None when not resuming -> Some true
+                    | None, Some _ -> Some false
+                    | _ -> None
+
+                match action with
+                | Some running ->
+                    let redownload = running && not resuming && plan.RedownloadCompleted
+                    this.ApplyQueueRunning({ definition with EvaluatedThrough = Some now }, running, redownload)
+                | None when resuming && now > through ->
+                    saveQueueAndMemberships (Some { definition with EvaluatedThrough = Some now }) []
+                | _ -> ()
+            | _ -> ()
 
     member this.LoadPersisted() =
-        for info in store.LoadAll() do
-            let recovered =
-                match info.State with
-                | Running
-                | Queued -> { info with State = Paused }
-                | other -> info
+        lock scheduler (fun () ->
+            if not loaded then
+                let memberships = queueStore.LoadMembership()
+                let legacy = ResizeArray<TaskId * QueueMembership>()
+                let mutable legacyPosition =
+                    memberships.Values
+                    |> Seq.filter (fun membership -> membership.QueueId = DownloadQueue.DefaultId)
+                    |> Seq.fold (fun highest membership -> max highest membership.Position) 0L
 
-            persist recovered
+                for info in store.LoadAll() do
+                    let memberInfo = memberships.TryFind info.Id
+                    let membership =
+                        match memberInfo with
+                        | Some membership -> membership
+                        | None ->
+                            legacyPosition <- legacyPosition + 1L
+                            let value =
+                                { QueueId = DownloadQueue.DefaultId
+                                  Position = legacyPosition
+                                  Held = false
+                                  ManualRun = false
+                                  RepeatFileName = None }
+                            legacy.Add(info.Id, value)
+                            value
 
-            let rt =
-                { Info = recovered
-                  Cts = new CancellationTokenSource()
-                  Run = Task.CompletedTask
-                  Pausing = false
-                  Removed = false
-                  Bytes = ref recovered.Progress.Downloaded
-                  Speed = Speedometer() }
+                    let recovered =
+                        match info.State, memberInfo with
+                        | (Running | Queued), None -> { info with State = Paused }
+                        | Running, Some _ -> { info with State = Queued }
+                        | _ -> info
 
-            tasks[recovered.Id] <- rt
-            emit (TaskAdded recovered)
+                    let request, fileName, contextError, recoveredInfo =
+                        try
+                            let request, fileName = store.LoadRequestOptions(info.Id)
+                            request, fileName, None, recovered
+                        with :? InvalidOperationException ->
+                            let message = "无法读取此任务的受保护请求配置，请移除任务后重新添加。"
+                            RequestContext.empty, None, Some message, { recovered with State = Failed; Error = Some message }
+
+                    if recoveredInfo <> info then persist recoveredInfo
+                    tasks[info.Id] <- makeRuntime recoveredInfo membership request fileName contextError
+                    emit (TaskAdded recoveredInfo)
+
+                if legacy.Count > 0 then queueStore.Save(None, List.ofSeq legacy)
+                this.EvaluateSchedules(true)
+                loaded <- true
+                this.TryStartQueued()
+                let period = TimeSpan.FromSeconds 1.
+                timer <- Some(clock.CreateTimer(TimerCallback(fun _ ->
+                    lock scheduler (fun () ->
+                        if not closing then
+                            try
+                                this.EvaluateSchedules(false)
+                                this.TryStartQueued()
+                            with :? SqliteException as error when isBusy error -> ())), null, period, period)))
 
     member private this.Launch(rt: Runtime) =
-        rt.Pausing <- false
-        rt.Cts <- new CancellationTokenSource()
+        let id = rt.Info.Id
+        let info = { rt.Info with State = Running; Error = None }
+        persist info
+        rt.StopAs <- None
+        let cts = new CancellationTokenSource()
+        rt.Cts <- cts
+        active.Add(id, rt)
+        withInfo rt (fun _ -> info)
 
-        withInfo rt (fun info ->
-            { info with
-                State = Running
-                Error = None })
+        let context =
+            { Info = rt.Info
+              RequestContext = rt.RequestContext
+              FileNameOverride = Option.orElse rt.FileNameOverride rt.Membership.RepeatFileName
+              Settings = current
+              Store = store
+              Http = http
+              Limiter = limiter
+              Gate = gate
+              Sink = mkSink rt
+              Ct = cts.Token }
 
-        publish rt
-
-        let work = task {
+        let run () = task {
+            let mutable failure = None
             try
+                match handlers.TryGetValue context.Info.Protocol with
+                | true, handler -> do! handler context
+                | _ -> failure <- Some "没有对应的下载协议处理器"
+            with ex ->
+                failure <- Some(safeError context.Info.Protocol ex)
+
+            lock scheduler (fun () ->
                 try
-                    match handlers.TryGetValue rt.Info.Protocol with
-                    | false, _ -> failwith $"未注册协议处理器: {rt.Info.Protocol}"
-                    | true, handler ->
-                        let ctx =
-                            { Info = rt.Info
-                              Settings = current
-                              Store = store
-                              Http = http
-                              Limiter = limiter
-                              Gate = gate
-                              Sink = mkSink rt
-                              Ct = rt.Cts.Token }
-
-                        do! handler ctx
-
-                        if rt.Removed then
-                            ()
-                        elif rt.Cts.IsCancellationRequested then
-                            stopSpeed rt
-                            let state = if rt.Pausing then Paused else Canceled
-                            withInfo rt (fun info -> { info with State = state })
-                            publish rt
-                        else
-                            stopSpeed rt
-
-                            withInfo rt (fun info ->
-                                let downloaded =
-                                    match info.Progress.Total with
-                                    | Some t -> t
-                                    | None -> info.Progress.Downloaded
-
-                                { info with
-                                    State = Completed
-                                    Progress =
-                                        { info.Progress with
-                                            Downloaded = downloaded
-                                            BytesPerSecond = 0L
-                                            Connections = 0 } })
-
-                            publish rt
-                with
-                | :? OperationCanceledException
-                | :? TaskCanceledException ->
-                    if not rt.Removed then
+                    if rt.Removed then
+                        store.Delete id
+                        if rt.DeleteFile then deleteSaved rt.Info.SavePath
+                    else
                         stopSpeed rt
-                        let state = if rt.Pausing then Paused else Canceled
-                        withInfo rt (fun info -> { info with State = state })
-                        publish rt
-                | ex ->
-                    if not rt.Removed then
-                        stopSpeed rt
+                        let state, error =
+                            match rt.StopAs, failure with
+                            | Some state, _ -> state, None
+                            | None, Some message -> Failed, Some message
+                            | None, None -> Completed, None
 
                         withInfo rt (fun info ->
-                            { info with
-                                State = Failed
-                                Error = Some ex.Message })
+                            let progress =
+                                if state = Completed then
+                                    { info.Progress with Downloaded = defaultArg info.Progress.Total info.Progress.Downloaded }
+                                else
+                                    info.Progress
+
+                            { info with State = state; Error = error; Progress = progress })
+
+                        if state <> Queued && rt.Membership.ManualRun then
+                            saveQueueAndMemberships None [ rt, { rt.Membership with ManualRun = false } ]
 
                         publish rt
-            finally
-                this.TryStartQueued()
+                finally
+                    active.Remove id |> ignore
+                    cts.Dispose()
+                    rt.Cts <- null
+                    this.TryStartQueued())
         }
 
-        rt.Run <- work :> Task
+        rt.Run <- Task.Run(Func<Task>(fun () -> run () :> Task))
+        emit (TaskUpdated info)
 
     member private this.TryStartQueued() =
+        let slots = current.MaxConcurrentTasks - active.Count
+        if not closing && slots > 0 then
+            let candidates =
+                tasks.Values
+                |> Seq.filter (fun rt ->
+                    rt.Info.State = Queued
+                    && rt.ContextError.IsNone
+                    && not (active.ContainsKey rt.Info.Id)
+                    && not rt.Membership.Held
+                    && (rt.Membership.ManualRun || (queueDefinition rt.Membership.QueueId).Queue.IsRunning))
+                |> Seq.sortBy (fun rt -> rt.Membership.Position, rt.Info.CreatedAt)
+                |> Seq.truncate slots
+                |> Seq.toArray
+
+            for rt in candidates do
+                try this.Launch rt
+                with :? SqliteException as error when isBusy error -> ()
+
+    member this.Add
+        (url: string, saveDir: string, ?queueId: Guid, ?addOnly: bool, ?fileName: string,
+         ?requestContext: RequestContext, ?protocol: Protocol) =
         lock scheduler (fun () ->
-            let cap = max 1 current.MaxConcurrentTasks
+            if closing then invalidOp "Ray 正在退出"
+            let trimmed = if isNull url then "" else url.Trim()
+            if String.IsNullOrWhiteSpace trimmed then invalidArg "url" "URL 为空"
 
-            let rec loop () =
-                if runningCount () >= cap then
-                    ()
-                else
-                    let next =
-                        tasks.Values
-                        |> Seq.filter (fun rt -> not rt.Removed && rt.Info.State = Queued)
-                        |> Seq.sortBy (fun rt -> rt.Info.CreatedAt)
-                        |> Seq.tryHead
+            let selectedQueue = defaultArg queueId DownloadQueue.DefaultId
+            queueDefinition selectedQueue |> ignore
+            let protocol = protocol |> Option.defaultWith (fun () -> ProtocolDetect.fromUrl trimmed)
+            if (protocol = Http || protocol = Hls) && (RequestContext.tryHttpUri trimmed).IsNone then
+                invalidArg "url" "请输入有效的 HTTP 或 HTTPS 下载地址"
 
-                    match next with
-                    | None -> ()
-                    | Some rt ->
-                        this.Launch rt
-                        loop ()
+            let request =
+                match RequestContext.validate (defaultArg requestContext RequestContext.empty) with
+                | Ok context -> context
+                | Error message -> invalidArg "requestContext" message
 
-            loop ())
+            match findDuplicate trimmed request with
+            | Some _ -> invalidOp "任务已在列表中"
+            | None -> ()
 
-    member this.Add(url: string, saveDir: string) =
-        let trimmed = url.Trim()
+            let overrideName =
+                fileName
+                |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                |> Option.map FileNames.sanitize
 
-        if String.IsNullOrWhiteSpace trimmed then
-            invalidArg "url" "URL 为空"
-
-        match findDuplicate trimmed with
-        | Some existing ->
-            invalidOp $"任务已在列表中：{existing.FileName}"
-        | None ->
             Directory.CreateDirectory saveDir |> ignore
-
-            let protocol = ProtocolDetect.fromUrl trimmed
-            let id = TaskId.create ()
-            let fileName = FileNames.fromUrl trimmed
-            let dest = FileNames.uniquePath (Path.Combine(saveDir, fileName))
-
-            let progress =
-                match FileNames.magnetSize trimmed with
-                | Some n -> { Progress.empty with Total = Some n }
-                | None -> Progress.empty
-
-            let startNow =
-                lock scheduler (fun () -> runningCount () < max 1 current.MaxConcurrentTasks)
+            let name = overrideName |> Option.defaultWith (fun () -> FileNames.fromUrl trimmed)
+            let dest = reservePath (reservedPaths ()) (Path.GetFullPath saveDir) name
+            let progress = { Progress.empty with Total = FileNames.magnetSize trimmed }
+            let membership =
+                { QueueId = selectedQueue
+                  Position = nextPosition selectedQueue
+                  Held = defaultArg addOnly false
+                  ManualRun = false
+                  RepeatFileName = None }
 
             let info =
-                { Id = id
+                { Id = TaskId.create ()
                   Url = trimmed
                   FileName = Path.GetFileName dest
                   SavePath = dest
                   Protocol = protocol
-                  State = if startNow then Running else Queued
+                  State = Queued
                   Progress = progress
                   Error = None
-                  CreatedAt = DateTimeOffset.Now }
+                  CreatedAt = clock.GetUtcNow() }
 
-            persist info
-
-            let rt =
-                { Info = info
-                  Cts = new CancellationTokenSource()
-                  Run = Task.CompletedTask
-                  Pausing = false
-                  Removed = false
-                  Bytes = ref 0L
-                  Speed = Speedometer() }
-
-            tasks[id] <- rt
+            store.Upsert(info, request, membership.QueueId, membership.Position, membership.Held, ?fileNameOverride = overrideName)
+            let rt = makeRuntime info membership request overrideName None
+            tasks.Add(info.Id, rt)
             emit (TaskAdded info)
+            queueChanged.Trigger()
+            this.TryStartQueued()
+            rt.Info)
 
-            if startNow then
-                this.Launch rt
-            else
+    member _.Pause(id: TaskId) =
+        lock scheduler (fun () ->
+            match tasks.TryGetValue id with
+            | true, rt when rt.Info.State = Running -> stopRun rt Paused
+            | true, rt when rt.Info.State = Queued ->
+                if rt.Membership.ManualRun then
+                    saveQueueAndMemberships None [ rt, { rt.Membership with ManualRun = false } ]
+                withInfo rt (fun info -> { info with State = Paused })
                 publish rt
-
-            rt.Info
-
-    member this.Pause(id: TaskId) =
-        match tasks.TryGetValue id with
-        | false, _ -> ()
-        | true, rt when rt.Info.State = Running ->
-            rt.Pausing <- true
-
-            try
-                rt.Cts.Cancel()
-            with _ ->
-                ()
-        | true, rt when rt.Info.State = Queued ->
-            withInfo rt (fun info -> { info with State = Paused })
-            publish rt
-        | _ -> ()
+            | _ -> ())
 
     member this.Resume(id: TaskId) =
-        match tasks.TryGetValue id with
-        | false, _ -> ()
-        | true, rt when rt.Info.State = Paused || rt.Info.State = Failed || rt.Info.State = Queued ->
-            this.Launch rt
-        | _ -> ()
+        lock scheduler (fun () ->
+            match tasks.TryGetValue id with
+            | true, rt when rt.ContextError.IsNone && (rt.Info.State = Paused || rt.Info.State = Failed || rt.Info.State = Queued) ->
+                let membership =
+                    { rt.Membership with
+                        Held = false
+                        ManualRun = not (queueDefinition rt.Membership.QueueId).Queue.IsRunning }
+                if membership <> rt.Membership then saveQueueAndMemberships None [ rt, membership ]
+                withInfo rt (fun info -> { info with State = Queued; Error = None })
+                publish rt
+                this.TryStartQueued()
+            | _ -> ())
 
     member this.Cancel(id: TaskId) =
-        match tasks.TryGetValue id with
-        | false, _ -> ()
-        | true, rt ->
-            rt.Pausing <- false
-
-            try
-                rt.Cts.Cancel()
-            with _ ->
-                ()
-
-            if not rt.Removed && rt.Info.State <> Running then
+        lock scheduler (fun () ->
+            match tasks.TryGetValue id with
+            | true, rt when rt.Info.State = Running -> stopRun rt Canceled
+            | true, rt when rt.Info.State <> Completed ->
+                if rt.Membership.ManualRun then saveQueueAndMemberships None [ rt, { rt.Membership with ManualRun = false } ]
                 withInfo rt (fun info -> { info with State = Canceled })
                 publish rt
                 this.TryStartQueued()
+            | _ -> ())
 
     member this.Remove(id: TaskId, deleteFile: bool) =
-        match tasks.TryGetValue id with
-        | false, _ -> ()
-        | true, rt ->
-            rt.Removed <- true
-            rt.Pausing <- false
-
-            try
-                rt.Cts.Cancel()
-            with _ ->
-                ()
-
-            tasks.TryRemove id |> ignore
-            store.Delete id
-
-            if deleteFile then
-                deleteSaved rt.Info.SavePath
-
-            emit (TaskRemoved id)
-            this.TryStartQueued()
+        lock scheduler (fun () ->
+            match tasks.TryGetValue id with
+            | true, rt ->
+                store.Delete id
+                rt.Removed <- true
+                rt.DeleteFile <- deleteFile
+                tasks.Remove id |> ignore
+                if active.ContainsKey id then
+                    stopRun rt Canceled
+                elif deleteFile then
+                    deleteSaved rt.Info.SavePath
+                emit (TaskRemoved id)
+                queueChanged.Trigger()
+                this.TryStartQueued()
+            | _ -> ())
 
     member this.PauseAll() =
-        for rt in tasks.Values do
-            this.Pause rt.Info.Id
+        lock scheduler (fun () ->
+            for id in tasks.Keys |> Seq.toArray do this.Pause id)
 
     member this.ResumeAll() =
-        for rt in tasks.Values do
-            match rt.Info.State with
-            | Paused
-            | Failed -> this.Resume rt.Info.Id
-            | _ -> ()
+        lock scheduler (fun () ->
+            for info in this.Snapshot() do
+                if info.State = Paused || info.State = Failed then this.Resume info.Id)
 
     member this.ClearCompleted() =
         for info in this.Snapshot() do
-            if info.State = Completed then
-                this.Remove(info.Id, false)
+            if info.State = Completed then this.Remove(info.Id, false)
 
     member this.UpdateSettings(next: EngineSettings) =
-        current <- EngineSettings.clamp next
-        limiter.SetLimit current.SpeedLimitBytesPerSecond
-        this.TryStartQueued()
+        lock scheduler (fun () ->
+            current <- EngineSettings.clamp next
+            limiter.SetLimit current.SpeedLimitBytesPerSecond
+            this.TryStartQueued())
 
     member _.Dispose() =
-        for rt in tasks.Values do
-            try
-                rt.Cts.Cancel()
-            with _ ->
-                ()
+        let work =
+            lock scheduler (fun () ->
+                if closing then
+                    None
+                else
+                    closing <- true
+                    timer |> Option.iter _.Dispose()
+                    timer <- None
+                    for rt in active.Values do
+                        if rt.StopAs.IsNone then stopRun rt Queued
+                    Some(active.Values |> Seq.map _.Run |> Seq.toArray))
 
-        gate.Dispose()
-        store.Dispose()
+        match work with
+        | Some activeWork ->
+            try
+                Task.WhenAll(activeWork).GetAwaiter().GetResult()
+            finally
+                gate.Dispose()
+                (queueStore :> IDisposable).Dispose()
+                store.Dispose()
+        | None -> ()
 
     interface IDisposable with
         member this.Dispose() = this.Dispose()

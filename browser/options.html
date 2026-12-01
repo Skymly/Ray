@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="ui.css">
+  <title>Ray 下载助手设置</title>
+</head>
+<body class="options">
+  <main>
+    <h1>Ray 下载助手设置</h1>
+    <form id="settings">
+      <label class="toggle"><input id="enabled" type="checkbox">启用下载助手</label>
+      <label class="toggle"><input id="automatic" type="checkbox">自动接管符合规则的下载</label>
+      <label for="extensions">接管的文件扩展名</label>
+      <input id="extensions" type="text" aria-describedby="extensions-hint" maxlength="1000">
+      <small id="extensions-hint">用逗号或空格分隔。留空时，下载由浏览器处理。</small>
+      <label for="excludedHosts">排除的域名</label>
+      <input id="excludedHosts" type="text" aria-describedby="hosts-hint" placeholder="例 example.com, files.example.org" maxlength="1000">
+      <small id="hosts-hint">匹配域名及其子域，适用于自动接管。</small>
+      <div class="controls"><button type="submit">保存</button><button id="ping" type="button" class="secondary">测试 Ray 连接</button></div>
+      <p id="status" role="status"></p>
+    </form>
+  </main>
+  <script src="options.mjs" type="module"></script>
+</body>
+</html>

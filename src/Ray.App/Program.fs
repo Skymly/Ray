@@ -2,7 +2,9 @@ namespace Ray.App
 
 open System
 open System.IO
+open System.Threading
 open Avalonia
+open Ray.Browser
 open Ray.Core
 
 module Program =
@@ -10,7 +12,10 @@ module Program =
         try
             let dir = EngineSettings.appDataDirectory ()
             Directory.CreateDirectory dir |> ignore
-            File.AppendAllText(Path.Combine(dir, "crash.log"), $"{DateTimeOffset.Now:o}{Environment.NewLine}{ex}{Environment.NewLine}{Environment.NewLine}")
+            File.AppendAllText(
+                Path.Combine(dir, "crash.log"),
+                $"{DateTimeOffset.Now:o}{Environment.NewLine}{ex.GetType().FullName}{Environment.NewLine}{ex.StackTrace}{Environment.NewLine}{Environment.NewLine}"
+            )
         with _ ->
             ()
 
@@ -21,9 +26,21 @@ module Program =
             | :? exn as ex -> logCrash ex
             | _ -> ())
 
-        AppBuilder
-            .Configure<App>()
-            .UsePlatformDetect()
-            .WithInterFont()
-            .LogToTrace()
-            .StartWithClassicDesktopLifetime(args)
+        let name = Bridge.pipeName (EngineSettings.appDataDirectory ()) + ".desktop"
+        use desktop = new Mutex(false, name)
+        let acquired =
+            try desktop.WaitOne 0
+            with :? AbandonedMutexException -> true
+
+        if not acquired then
+            0
+        else
+            try
+                AppBuilder
+                    .Configure<App>()
+                    .UsePlatformDetect()
+                    .WithInterFont()
+                    .LogToTrace()
+                    .StartWithClassicDesktopLifetime(args)
+            finally
+                desktop.ReleaseMutex()

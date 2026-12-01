@@ -1,6 +1,8 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Ray.App/Ray.App.fsproj" />
+    <Project Path="src/Ray.Browser/Ray.Browser.fsproj" />
+    <Project Path="src/Ray.Browser.Host/Ray.Browser.Host.fsproj" />
     <Project Path="src/Ray.Core/Ray.Core.fsproj" />
     <Project Path="src/Ray.Engine/Ray.Engine.fsproj" />
     <Project Path="src/Ray.Hls/Ray.Hls.fsproj" />

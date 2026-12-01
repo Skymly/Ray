@@ -78,7 +78,7 @@ module Playlist =
             |> Array.map (fun l -> l.Trim())
             |> Array.filter (fun l -> l.Length > 0)
 
-        if lines.Length = 0 || not (lines[0].StartsWith("#EXTM3U", StringComparison.Ordinal)) then
+        if lines.Length = 0 || lines[0] <> "#EXTM3U" then
             Error "不是有效的 HLS 播放列表"
         else
             let mutable i = 1
@@ -104,22 +104,36 @@ module Playlist =
                 elif line.StartsWith("#EXT-X-MAP:", StringComparison.Ordinal) then
                     let attrs = splitAttrs (line.Substring("#EXT-X-MAP:".Length))
 
-                    match attrs.TryFind "URI" with
-                    | Some uri -> mapUri <- Some(resolve baseUri uri)
-                    | None -> ()
-                elif line.StartsWith("#EXT-X-KEY:", StringComparison.Ordinal) then
-                    let attrs = splitAttrs (line.Substring("#EXT-X-KEY:".Length))
-
-                    match attrs.TryFind "METHOD" with
-                    | Some "NONE" -> currentEnc <- Unencrypted
-                    | Some "AES-128" ->
+                    if attrs.ContainsKey "BYTERANGE" then
+                        error <- Some "暂不支持使用字节范围的 HLS 初始化片段"
+                    elif currentEnc <> Unencrypted then
+                        error <- Some "暂不支持加密的 HLS 初始化片段"
+                    else
                         match attrs.TryFind "URI" with
+                        | None -> error <- Some "HLS 初始化片段缺少 URI"
                         | Some uri ->
-                            let iv = attrs.TryFind "IV" |> Option.bind parseIv
-                            currentEnc <- Aes128(string (resolve baseUri uri), iv)
-                        | None -> error <- Some "AES-128 缺少 URI"
-                    | Some other -> error <- Some $"不支持的加密方法: {other}"
-                    | None -> error <- Some "KEY 缺少 METHOD"
+                            let target = resolve baseUri uri
+                            match mapUri with
+                            | Some previous when previous <> target -> error <- Some "暂不支持变更 HLS 初始化片段"
+                            | _ -> mapUri <- Some target
+                elif line.StartsWith("#EXT-X-BYTERANGE:", StringComparison.Ordinal) then
+                    error <- Some "暂不支持使用字节范围的 HLS 片段"
+                elif line.StartsWith("#EXT-X-KEY:", StringComparison.Ordinal) || line.StartsWith("#EXT-X-SESSION-KEY:", StringComparison.Ordinal) then
+                    let sessionKey = line.StartsWith("#EXT-X-SESSION-KEY:", StringComparison.Ordinal)
+                    let attrs = splitAttrs (line.Substring(line.IndexOf(':') + 1))
+
+                    match attrs.TryFind "METHOD", attrs.TryFind "KEYFORMAT" with
+                    | Some "NONE", _ -> currentEnc <- Unencrypted
+                    | Some "AES-128", (None | Some "identity") ->
+                        let iv = attrs.TryFind "IV" |> Option.bind parseIv
+                        match attrs.TryFind "URI", iv with
+                        | None, _ -> error <- Some "AES-128 缺少 URI"
+                        | _, Some bytes when bytes.Length <> 16 -> error <- Some "HLS AES-128 初始化向量长度无效"
+                        | _, None when attrs.ContainsKey "IV" -> error <- Some "HLS AES-128 初始化向量无效"
+                        | Some uri, _ when not sessionKey -> currentEnc <- Aes128(string (resolve baseUri uri), iv)
+                        | _ -> ()
+                    | Some _, _ -> error <- Some "暂不支持此 HLS 加密格式"
+                    | None, _ -> error <- Some "HLS 密钥缺少加密方法"
                 elif line.StartsWith("#EXTINF:", StringComparison.Ordinal) then
                     let payload = line.Substring("#EXTINF:".Length)
                     let comma = payload.IndexOf ','
@@ -128,7 +142,7 @@ module Playlist =
                     match Double.TryParse(num, NumberStyles.Float, CultureInfo.InvariantCulture) with
                     | true, d -> pendingDuration <- Some d
                     | _ -> pendingDuration <- Some 0.0
-                elif line.StartsWith("#EXT-X-ENDLIST", StringComparison.Ordinal) then
+                elif line = "#EXT-X-ENDLIST" then
                     ended <- true
                 elif line.StartsWith("#") then
                     ()

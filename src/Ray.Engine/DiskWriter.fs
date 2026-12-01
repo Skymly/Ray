@@ -45,6 +45,8 @@ type DiskWriter(path: string, total: int64 option) =
             do! RandomAccess.WriteAsync(handle, data, offset, ct)
     }
 
+    member _.SetLength(length: int64) = RandomAccess.SetLength(handle, length)
+
     member _.Dispose() = handle.Dispose()
 
     interface IDisposable with

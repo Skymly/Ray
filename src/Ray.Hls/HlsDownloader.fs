@@ -1,8 +1,11 @@
 namespace Ray.Hls
 
 open System
+open System.Collections.Concurrent
 open System.IO
+open System.Net.Http
 open System.Security.Cryptography
+open System.Text
 open System.Threading
 open System.Threading.Tasks
 open Ray.Core
@@ -10,6 +13,24 @@ open Ray.Engine
 open Ray.Http
 
 module HlsDownload =
+    let private readLimited (response: HttpResponseMessage) maxBytes (ct: CancellationToken) = task {
+        DownloadResponse.ensureSuccess response
+        use! stream = response.Content.ReadAsStreamAsync ct
+        use output = new MemoryStream()
+        let buffer = Array.zeroCreate (min (maxBytes + 1) 16384)
+        let mutable reading = true
+
+        while reading do
+            let! bytesRead = stream.ReadAsync(buffer.AsMemory(), ct)
+            if output.Length + int64 bytesRead > int64 maxBytes then
+                raise (RequestFailure("HLS 播放列表或密钥大小超出限制", false))
+
+            reading <- bytesRead > 0
+            output.Write(buffer, 0, bytesRead)
+
+        return output.ToArray()
+    }
+
     let private ivFromSequence (seq: int64) =
         let iv = Array.zeroCreate 16
         let bytes = BitConverter.GetBytes seq
@@ -20,21 +41,11 @@ module HlsDownload =
         Array.Copy(bytes, 0, iv, 8, 8)
         iv
 
-    let private decrypt (enc: Encryption) (keyCache: Collections.Generic.Dictionary<string, byte[]>) (http: Net.Http.HttpClient) (ct: Threading.CancellationToken) (data: byte[]) (sequence: int64) = task {
+    let private decrypt (enc: Encryption) getKey (data: byte[]) (sequence: int64) = task {
         match enc with
         | Unencrypted -> return data
         | Aes128(uri, iv) ->
-            let! key =
-                task {
-                    match keyCache.TryGetValue uri with
-                    | true, k -> return k
-                    | false, _ ->
-                        let bytes = http.GetByteArrayAsync(uri, ct)
-                        let! k = bytes
-                        keyCache[uri] <- k
-                        return k
-                }
-
+            let! (key: byte[]) = getKey uri
             let ivBytes = defaultArg iv (ivFromSequence sequence)
             use aes = Aes.Create()
             aes.Mode <- CipherMode.CBC
@@ -42,51 +53,90 @@ module HlsDownload =
             aes.Key <- key
             aes.IV <- ivBytes
             use dec = aes.CreateDecryptor()
-            return dec.TransformFinalBlock(data, 0, data.Length)
+            let decrypted =
+                try
+                    dec.TransformFinalBlock(data, 0, data.Length)
+                with :? CryptographicException ->
+                    raise (RequestFailure("无法解密 HLS AES-128 片段", false))
+
+            return decrypted
     }
 
-    let private fetchPlaylist (http: Net.Http.HttpClient) (uri: Uri) (ct: Threading.CancellationToken) = task {
-        let! text = http.GetStringAsync(uri, ct)
+    let private fetchText (transport: RequestTransport) (uri: Uri) allowSensitive (ct: CancellationToken) = task {
+        let! result = transport.Get(uri, None, ct, allowSensitive = allowSensitive)
+        use response = result.Response
+        let! bytes = readLimited response 1_048_576 ct
+        let text =
+            try
+                UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF')
+            with :? DecoderFallbackException ->
+                raise (RequestFailure("HLS 播放列表编码无效", false))
 
-        match Playlist.parse text uri with
-        | Error e -> return failwith e
-        | Ok kind -> return kind
+        return result.Uri, result.CanSendSensitive, text
+    }
+
+    let inspect (http: HttpClient) (url: string) (context: RequestContext) (ct: CancellationToken) = task {
+        use transport = RequestTransport.Create(http, url, context)
+        let! uri, _, text = fetchText transport transport.Origin true ct
+        return uri, text
+    }
+
+    let private fetchPlaylist transport uri allowSensitive ct = task {
+        let! effective, canSendSensitive, text = fetchText transport uri allowSensitive ct
+        let parsed =
+            try
+                Playlist.parse text effective
+            with :? UriFormatException ->
+                raise (RequestFailure("HLS 播放列表包含无效的资源地址", false))
+
+        match parsed with
+        | Error message -> return raise (RequestFailure(message, false))
+        | Ok kind -> return effective, canSendSensitive, kind
     }
 
     let start (ctx: SessionContext) : Task =
         task {
-            let root = Uri ctx.Info.Url
-            let! first = fetchPlaylist ctx.Http root ctx.Ct
+            use transport = RequestTransport.Create(ctx.Http, ctx.Info.Url, ctx.RequestContext)
+            let! root, rootCanSendSensitive, first = fetchPlaylist transport transport.Origin true ctx.Ct
 
-            let! media, mediaUri =
+            let! media, mediaUri, mediaCanSendSensitive =
                 task {
+                    let selected = RequestContext.tryHttpUri ctx.RequestContext.HlsVariantUrl
+
                     match first with
                     | Master variants ->
-                        let best =
-                            variants
-                            |> List.maxBy (fun v -> v.Bandwidth)
+                        let variant =
+                            match selected with
+                            | None -> variants |> List.maxBy (fun v -> v.Bandwidth)
+                            | Some target ->
+                                variants
+                                |> List.tryFind (fun variant -> variant.Uri = target)
+                                |> Option.defaultWith (fun () -> raise (RequestFailure("所选清晰度已不在 HLS 播放列表中", false)))
 
-                        let! second = fetchPlaylist ctx.Http best.Uri ctx.Ct
+                        let! effective, canSendSensitive, second =
+                            fetchPlaylist transport variant.Uri rootCanSendSensitive ctx.Ct
 
                         match second with
-                        | Media m -> return m, best.Uri
-                        | Master _ -> return failwith "嵌套 master playlist 不受支持"
-                    | Media m -> return m, root
+                        | Media m -> return m, effective, canSendSensitive
+                        | Master _ -> return raise (RequestFailure("暂不支持嵌套 HLS 主播放列表", false))
+                    | Media _ when selected.IsSome ->
+                        return raise (RequestFailure("HLS 主播放列表已变更，无法使用所选清晰度", false))
+                    | Media m -> return m, root, rootCanSendSensitive
                 }
 
             if not media.Ended then
-                failwith "暂不支持 HLS Live（缺少 EXT-X-ENDLIST）"
+                raise (RequestFailure("暂不支持 HLS 直播或尚未结束的流（缺少 EXT-X-ENDLIST）", false))
 
-            let fileName =
-                let fromUrl = FileNames.fromUrl (string mediaUri)
-
-                if fromUrl.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) then
-                    Path.ChangeExtension(fromUrl, ".ts")
+            let dest =
+                if ctx.FileNameOverride.IsSome || File.Exists ctx.Info.SavePath then
+                    ctx.Info.SavePath
                 else
-                    fromUrl
+                    let fromUrl = FileNames.fromUrl (string mediaUri)
+                    let extension = if media.MapUri.IsSome then ".mp4" else ".ts"
+                    let fileName = Path.ChangeExtension(fromUrl, extension)
+                    Path.Combine(Path.GetDirectoryName ctx.Info.SavePath, fileName) |> FileNames.uniquePath
 
-            let dest = Path.Combine(Path.GetDirectoryName ctx.Info.SavePath, fileName)
-            ctx.Sink.SetFileName fileName
+            ctx.Sink.SetFileName(Path.GetFileName dest)
             ctx.Sink.SetSavePath dest
 
             let items =
@@ -99,56 +149,69 @@ module HlsDownload =
                   | None -> ()
                   yield! media.Segments ]
 
-            Directory.CreateDirectory(Path.GetDirectoryName dest) |> ignore
-
             let slots: TaskCompletionSource<byte[]>[] =
-                Array.init items.Length (fun _ -> TaskCompletionSource<byte[]>())
+                Array.init items.Length (fun _ -> TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously))
 
-            let keyCache = Collections.Generic.Dictionary<string, byte[]>()
+            use writer = new DiskWriter(dest, None)
+            use stop = CancellationTokenSource.CreateLinkedTokenSource(ctx.Ct)
+            let ct = stop.Token
+            let keyCache = ConcurrentDictionary<string, Lazy<Task<byte[]>>>()
+
+            let getKey uri =
+                keyCache.GetOrAdd(uri, fun uri -> lazy (
+                    HttpProbe.retry ctx.Settings.MaxRetries (fun ct -> task {
+                        let! result = transport.Get(Uri uri, None, ct, allowSensitive = mediaCanSendSensitive)
+                        use response = result.Response
+                        let! key = readLimited response 16 ct
+                        if key.Length <> 16 then
+                            raise (RequestFailure("HLS AES-128 密钥长度无效", false))
+
+                        return key
+                    }) ct)).Value
+
             let workerCount = min ctx.Settings.ConnectionsPerTask (max 1 items.Length)
             ctx.Sink.SetConnections workerCount
             let mutable nextIndex = 0
 
             let worker () = task {
-                let mutable looping = true
-
-                while looping do
-                    let i = Interlocked.Increment &nextIndex - 1
-
-                    if i >= items.Length then
-                        looping <- false
-                    else
+                try
+                    let mutable i = Interlocked.Increment &nextIndex - 1
+                    while i < items.Length do
                         let seg = items[i]
-                        do! ctx.Gate.WaitAsync ctx.Ct
+                        do! ctx.Gate.WaitAsync ct
 
                         try
-                            try
-                                let! raw =
-                                    HttpProbe.retry
-                                        ctx.Settings.MaxRetries
-                                        (fun ct -> HttpDownload.fetchBytes ctx.Http ctx.Limiter ctx.Sink seg.Uri ct)
-                                        ctx.Ct
+                            let! raw =
+                                HttpProbe.retry
+                                    ctx.Settings.MaxRetries
+                                    (fun ct -> HttpDownload.fetchBytes transport mediaCanSendSensitive ctx.Limiter ctx.Sink seg.Uri ct)
+                                    ct
 
-                                let! plain = decrypt seg.Encryption keyCache ctx.Http ctx.Ct raw seg.Sequence
-                                slots[i].TrySetResult plain |> ignore
-                            with ex ->
-                                slots[i].TrySetException ex |> ignore
-                                raise ex
+                            let! plain = decrypt seg.Encryption getKey raw seg.Sequence
+                            slots[i].TrySetResult plain |> ignore
                         finally
                             ctx.Gate.Release() |> ignore
+
+                        i <- Interlocked.Increment &nextIndex - 1
+                with ex ->
+                    stop.Cancel()
+                    raise ex
             }
 
             let workers = Array.init workerCount (fun _ -> worker () :> Task)
 
-            use writer = new DiskWriter(dest, None)
-            let mutable offset = 0L
-
             let writeTask = task {
-                for i in 0 .. items.Length - 1 do
-                    let! data = slots[i].Task.WaitAsync ctx.Ct
-                    do! writer.WriteAsync(offset, ReadOnlyMemory data, ctx.Ct)
-                    offset <- offset + int64 data.Length
-                    ctx.Sink.SetTotal offset
+                try
+                    let mutable offset = 0L
+                    for i in 0 .. items.Length - 1 do
+                        let! data = slots[i].Task.WaitAsync ct
+                        do! writer.WriteAsync(offset, ReadOnlyMemory data, ct)
+                        offset <- offset + int64 data.Length
+                        ctx.Sink.SetTotal offset
+                    writer.SetLength offset
+                with ex ->
+                    stop.Cancel()
+                    raise ex
             }
 
             try
