@@ -512,7 +512,8 @@ let ``resume after same length source changes never completes a mixed file`` (sc
             release.Set()
             if refresh then
                 let replacement = origin + "/refreshed?signature=test-only"
-                manager.UpdateSource(added.Id, replacement)
+                let renewed = { RequestContext.empty with UserAgent = "Ray-Renewed-Fixture" }
+                manager.UpdateSource(added.Id, replacement, requestContext = renewed)
                 Assert.Equal(replacement, (Assert.Single(store.LoadAll())).Url)
                 if OperatingSystem.IsWindows() then
                     use audit = new SqliteConnection($"Data Source={db};Pooling=False")
@@ -538,7 +539,7 @@ let ``resume after same length source changes never completes a mixed file`` (sc
         let completed = current ()
         Assert.True(completed.State = Completed, defaultArg completed.Error "not completed")
         Assert.Equal(savedPath, completed.SavePath)
-        if refresh then Assert.Contains(server.Requests, fun request -> request.Target = "/refreshed?signature=test-only")
+        if refresh then Assert.Contains(server.Requests, fun request -> request.Target = "/refreshed?signature=test-only" && request.Headers.TryFind "user-agent" = Some "Ray-Renewed-Fixture")
         let actual = File.ReadAllBytes completed.SavePath
         Assert.True(actual = first || actual = second,
                     $"Completed file mixes source versions: first={actual[0]}, second={actual[64000]}")
@@ -705,7 +706,7 @@ let ``HLS sliding window checkpoints resume after restart and reject a changed p
     use release = new ManualResetEventSlim(false)
     let body v index = Array.create 128 (byte ((v + index) % 251))
     let serve request =
-        if request.Target = "/vod.m3u8" then
+        if request.Target = "/vod.m3u8" || request.Target.StartsWith("/renewed.m3u8?") then
             let entries = [ for i in 0 .. count - 1 -> $"#EXTINF:1,\n/{version}/{i}" ]
             ok (Encoding.UTF8.GetBytes(String.concat "\n" (["#EXTM3U"] @ entries @ ["#EXT-X-ENDLIST"])))
         else
@@ -730,6 +731,7 @@ let ``HLS sliding window checkpoints resume after restart and reject a changed p
             Assert.Equal(Some(int64 count * 128L), partial.Progress.Total)
             manager.Pause info.Id
             Assert.True(SpinWait.SpinUntil((fun () -> (Assert.Single(manager.Snapshot())).State = Paused), 5000))
+            manager.UpdateSource(info.Id, url.Replace("vod.m3u8", "renewed.m3u8?signature=renewed"))
             info.Id
         if changeSource then version <- 1
         release.Set()

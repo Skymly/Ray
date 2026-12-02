@@ -32,6 +32,16 @@ clean
 
 将末行改为 `threat` 或 `error`，分别返回退出码 1 或 5；威胁退出码配置为 `1`。实际扫描器的参数和退出码应按其文档配置。
 
+## 任务详情、队列与桌面设置
+
+- **换链续传**。暂停或失败的任务在「详情 → 更换链接」输入新地址。勾选替换请求参数可更新 Cookie、Referer、授权、UA 或代理。同一站点默认沿用旧参数；跨站点默认清空。HTTP 使用源校验值和长度判断能否复用分块，FTP 使用 SIZE、MDTM 和 REST。任务 ID 和保存路径沿用原值。
+- **HLS**。仅持有一个连接窗口的分片，按播放顺序写入并刷新到磁盘。SQLite 保存播放列表与资源指纹、已写入的连续片数和文件长度。恢复时截去检查点后的尾部，指纹变更时重下。传输期间的总量为分片平均长度估计值，完成时为实际输出长度。
+- **文件工具**。详情里的 HTTP 地图按文件偏移从左到右显示绿色已完成、蓝色传输中和灰色待下载，大任务合并为最多 48 组。点击「计算 SHA-256」后可粘贴预期值即时比对。先在下载工具中启用扫描器，即可对已有文件选择「重新扫描」。
+- **队列管理**。选择自定义队列，在名称栏输入新名称后点击「重命名」。「删除队列」按原队列顺序将成员追加到默认队列。单个任务从详情中的「移至队列」切换。
+- **队列完成后**。在队列面板选择动作并点击「保存动作」。一批任务全部完成后可播放系统提示音、打开最后完成项所在目录、运行程序或退出 Ray。命令填写程序路径，每行一个参数，`{file}` 替换为最后完成的完整路径。退出前显示 10 秒可取消倒计时；暂停、排队或失败的成员会阻止提前触发。
+- **桌面**。默认深色，主窗口和下载工具同步切换浅色或跟随系统。默认关窗退出，开启「关闭窗口时最小化到托盘」后可在托盘菜单中显示、暂停、继续或退出。同一 Windows 用户与数据目录共用一个桌面实例。
+- **列表和性能**。队列顺序、添加时间、名称、进度、速度和大小可用于排序，状态、搜索和协议或分类可以组合筛选。状态栏显示最近 30 秒的总下载速度。HTTP、FTP 和 HLS 连接共用字节预约限速器，MonoTorrent 的引擎级下载上限随设置同步更新。纯字节进度更新以 1.8 秒节流写入 SQLite，状态和关键元数据变更立即保存。
+
 ## 验收结果
 
 自动化测试和真实桌面验证分别记录，桌面验证使用 Windows UI Automation 操作实际 Avalonia 进程、真实 Windows 剪贴板、本地 HTTP/FTP 服务和独立数据目录。
@@ -71,15 +81,17 @@ clean
 - 抓取处理静态 HTML、CSS 和引用资源，不运行网页 JavaScript；不保证动态站点、登录流程或跨域资源完整离线。取消后已写入的离线文件保留。
 - FTP 为二进制被动模式，支持 EPSV/PASV，不支持 FTPS/SFTP 或任务代理。续传依赖 SIZE、MDTM 和 REST，不能识别服务器刻意保留长度和修改时间的内容替换；可提供 SHA-256 做最终校验。
 - 剪贴板仅 Windows；只进入待确认表单，不自动开始下载。
-- 配额统计下载任务的数据负载，含重试，不是系统网卡计费；元数据、抓取/ZIP 工具请求和 BT 上传不计入。达到阈值时允许已收到的缓冲区提交，存在并发缓冲区余量；BT 约每 500 ms 采样。HLS 和不支持 Range 的 HTTP 恢复会完整重下，需要为一次完整下载留足周期配额。限速与配额互相独立。
+- 配额统计下载任务的数据负载，含重试，不是系统网卡计费；元数据、抓取/ZIP 工具请求和 BT 上传不计入。达到阈值时允许已收到的缓冲区提交，存在并发缓冲区余量；BT 约每 500 ms 采样。HLS 恢复到已写入的分片边界；不支持 Range 的 HTTP 恢复时需要重下完整文件。限速与配额互相独立。
 - ZIP 当前不支持 ZIP64、分卷或超过 32 MiB 的中央目录；预览不验证文件数据 CRC，也不解压内容。远程不支持 Range 时需先下载后本地预览。
 - 扫描结果按配置的进程退出码解释；未绑定某个杀毒厂商，也不自动隔离。配置默认关闭；下载完成后启用不会追溯扫描旧的已完成任务。
 
 ## 重复运行
 
 ```powershell
+dotnet build src/Ray.App
 dotnet test
 node --test browser/tests/*.test.mjs
+git diff --check
 dotnet publish src/Ray.App -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o artifacts/Ray.Goal
 dotnet publish src/Ray.Browser.Host -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o artifacts/Ray.Browser.Host.Goal
 ```
@@ -90,6 +102,7 @@ dotnet publish src/Ray.Browser.Host -c Release -r win-x64 --self-contained true 
 $env:RAY_VERIFY_EXECUTABLE = "$PWD\artifacts\Ray.Goal\Ray.App.exe"
 python scripts/Verify-Desktop.py
 python scripts/Verify-Desktop-Extras.py
+python scripts/Verify-Desktop-Polish.py
 Remove-Item Env:RAY_VERIFY_EXECUTABLE
 ```
 

@@ -170,8 +170,17 @@ module HlsDownload =
             let segments = Array.ofList items
             let window = min segments.Length (max 1 ctx.Settings.ConnectionsPerTask)
             let fingerprint =
-                Encoding.UTF8.GetBytes(mediaUri.GetLeftPart(UriPartial.Path) + "\n" + playlistText)
-                |> SHA256.HashData |> Convert.ToHexString
+                // The playlist itself can move while its resolved media resources stay identical.
+                use hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+                let append (text: string) =
+                    let bytes = Encoding.UTF8.GetBytes text
+                    hash.AppendData(BitConverter.GetBytes(bytes.Length))
+                    hash.AppendData bytes
+                append playlistText
+                for segment in segments do
+                    append segment.Uri.AbsoluteUri
+                    match segment.Encryption with Aes128(key, _) -> append key | Unencrypted -> ()
+                Convert.ToHexString(hash.GetHashAndReset())
             let completed, length =
                 ctx.Store.LoadHlsCheckpoint(ctx.Info.Id, fingerprint)
                 |> Option.filter (fun (count, length) ->

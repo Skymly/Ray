@@ -766,3 +766,15 @@ let ``queue migration preserves order and emits a single completion per batch`` 
     Assert.True((ids = (manager.QueueTasks DownloadQueue.DefaultId |> List.map _.Id)), "persisted order")
     Assert.Equal<Guid>([ DownloadQueue.DefaultId; surviving ], manager.Queues() |> List.map _.Id)
     Assert.Equal(OpenFolder, (manager.Queues()).Head.Completion)
+
+[<Fact>]
+let ``queue command preserves literal arguments after storing the action`` () =
+    let path = Path.Combine(Path.GetTempPath(), "a & b (1).bin")
+    let action = RunCommand("viewer.exe", ["--input"; "{file}"; "two words"; ""])
+    match CompletionAction.decode (CompletionAction.encode action) with
+    | RunCommand(exe, args) ->
+        let start = Ray.App.Shell.commandStart exe args path
+        Assert.False(start.UseShellExecute)
+        Assert.Equal("viewer.exe", start.FileName)
+        Assert.Equal<string>([| "--input"; path; "two words"; "" |], start.ArgumentList)
+    | _ -> failwith "queue command was lost"

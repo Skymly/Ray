@@ -113,6 +113,7 @@ type private FtpFixture(allowRest: bool) =
 [<Theory>]
 [<InlineData("resume")>]
 [<InlineData("no-rest")>]
+[<InlineData("refresh")>]
 [<InlineData("changed")>]
 [<InlineData("missing")>]
 let ``ftp authenticated transfer resumes or safely redownloads across restart`` scenario =
@@ -134,6 +135,7 @@ let ``ftp authenticated transfer resumes or safely redownloads across restart`` 
             Assert.True((current ()).State <> Failed, defaultArg (current ()).Error "transfer failed")
             manager.Pause added.Id
             Assert.True(SpinWait.SpinUntil((fun () -> (current ()).State = Paused), 5000))
+            if scenario = "refresh" then manager.UpdateSource(added.Id, server.Url.Replace("file.bin", "renewed.bin"))
             added.Id, (current ()).SavePath
         if scenario = "changed" then server.ChangeVersion()
         if scenario = "missing" then File.Delete path
@@ -149,7 +151,8 @@ let ``ftp authenticated transfer resumes or safely redownloads across restart`` 
         Assert.True((current ()).State = Completed, defaultArg (current ()).Error "not complete")
         Assert.Equal<byte>(server.Payload, File.ReadAllBytes (current ()).SavePath)
         Assert.Equal(128_000L, (current ()).Progress.Downloaded)
-        if scenario = "resume" then Assert.Contains(server.Rests, fun offset -> offset > 0L)
+        Assert.Equal(path, (current ()).SavePath)
+        if scenario = "resume" || scenario = "refresh" then Assert.Contains(server.Rests, fun offset -> offset > 0L)
     finally
         use connection = new SqliteConnection($"Data Source={db}")
         SqliteConnection.ClearPool connection
