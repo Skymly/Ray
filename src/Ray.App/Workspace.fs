@@ -18,6 +18,7 @@ module Workspace =
     type Panel =
         | Settings
         | Request
+        | RefreshSource of TaskId
         | Queues
         | Categories
         | Batch
@@ -91,6 +92,15 @@ module Workspace =
           PendingRemove: TaskId option
           StatusError: bool
           RequestContext: RequestContext
+          DetailTask: TaskId option
+          DetailChunks: Chunks.Snapshot array
+          DetailQueue: Guid
+          DetailExpected: string
+          DetailDigest: string
+          DetailBusy: bool
+          ScannerEnabled: bool
+          ReplacementUrl: string
+          ReplacementContext: RequestContext option
           ExpectedSha256: string
           Categories: FileCategory list
           Category: string option
@@ -100,6 +110,9 @@ module Workspace =
           Queues: DownloadQueue list
           SelectedQueue: Guid option
           QueueOrder: TaskId list
+          ActionKind: int
+          ActionProgram: string
+          ActionArgs: string
           QueueName: string
           PlanInput: PlanInput }
 
@@ -123,11 +136,28 @@ module Workspace =
         | SetCategoryRules of string
         | SaveCategories
         | Add of addOnly: bool
+        | ToggleDetail of TaskId
+        | SetDetailExpected of string
+        | HashFile of TaskId
+        | Rescan of TaskId
+        | DetailResult of TaskId * Result<string option, string>
+        | EditSource of TaskId
+        | SetReplacementUrl of string
+        | EditReplacementContext of bool
+        | SetReplacementField of RequestField * string
+        | SaveReplacement of TaskId
         | SetRequestField of RequestField * string
         | QueueChanged
         | SelectQueueIndex of int
         | SetQueueName of string
         | CreateQueue
+        | RenameQueue
+        | DeleteQueue
+        | MoveToQueue of TaskId * int
+        | ChooseAction of int
+        | SetActionProgram of string
+        | SetActionArgs of string
+        | SaveAction
         | ToggleQueue
         | StartWaitingTasks
         | MoveQueueTask of TaskId * int
@@ -302,6 +332,15 @@ module Workspace =
           PendingRemove = None
           StatusError = false
           RequestContext = RequestContext.empty
+          DetailTask = None
+          DetailChunks = [||]
+          DetailQueue = Guid.Empty
+          DetailExpected = ""
+          DetailDigest = ""
+          DetailBusy = false
+          ScannerEnabled = false
+          ReplacementUrl = ""
+          ReplacementContext = None
           ExpectedSha256 = ""
           Categories = services.Manager.Categories()
           Category = None
@@ -311,9 +350,24 @@ module Workspace =
           Queues = services.Manager.Queues()
           SelectedQueue = None
           QueueOrder = []
+          ActionKind = 0
+          ActionProgram = ""
+          ActionArgs = ""
           QueueName = ""
           PlanInput = emptyPlan },
         Cmd.none
+
+    let private editRequest (context: RequestContext) field text =
+        match field with
+        | Cookie -> { context with Cookie = text }
+        | Referer -> { context with Referer = text }
+        | UserAgent -> { context with UserAgent = text }
+        | Authorization -> { context with Authorization = text }
+        | SiteUsername -> { context with Username = text }
+        | SitePassword -> { context with Password = text }
+        | ProxyUrl -> { context with ProxyUrl = text }
+        | ProxyUsername -> { context with ProxyUsername = text }
+        | ProxyPassword -> { context with ProxyPassword = text }
 
     let update (services: Services) (msg: Msg) (model: Model) : Model * Cmd<Msg> =
         let manager = services.Manager
@@ -432,19 +486,50 @@ module Workspace =
                 flash "分类规则已保存" ({ model with Categories = rules; Category = None; OpenPanel = None }, Cmd.none)
             with :? ArgumentException as error -> userError error.Message model
         | Add addOnly -> addItems model.Url addOnly model.RequestContext
+        | ToggleDetail id ->
+            let selected = if model.DetailTask = Some id then None else Some id
+            { model with DetailTask = selected; DetailExpected = ""; DetailDigest = ""; DetailBusy = false
+                         DetailChunks = if selected.IsSome then manager.ChunkMap id else [||]
+                         DetailQueue = manager.QueueOf id; ScannerEnabled = manager.ScannerSettings.Enabled }, Cmd.none
+        | SetDetailExpected value -> { model with DetailExpected = value.Trim() }, Cmd.none
+        | HashFile id | Rescan id ->
+            let perform () = task {
+                try
+                    if msg = HashFile id then
+                        let! digest = manager.HashFile(id, Threading.CancellationToken.None)
+                        return Ok(Some digest)
+                    else
+                        let! result = manager.Rescan(id, Threading.CancellationToken.None)
+                        return if result.Status = "passed" then Ok None else Error result.Message
+                with _ -> return Error "无法读取文件或运行扫描器，请检查任务状态和文件路径"
+            }
+            { model with DetailBusy = true }, Cmd.OfTask.perform perform () (fun result -> DetailResult(id, result))
+        | DetailResult(id, _) when model.DetailTask <> Some id -> model, Cmd.none
+        | DetailResult(_, result) ->
+            let next = { model with DetailBusy = false }
+            match result with
+            | Ok(Some hash) -> { next with DetailDigest = hash }, Cmd.none
+            | Ok None -> flash "扫描通过" (next, Cmd.none)
+            | Error error -> userError error next
+        | EditSource id ->
+            { model with ReplacementUrl = ""; ReplacementContext = None; OpenPanel = Some(RefreshSource id) }, Cmd.none
+        | SetReplacementUrl url -> { model with ReplacementUrl = url }, Cmd.none
+        | EditReplacementContext enabled ->
+            { model with ReplacementContext = if enabled then Some RequestContext.empty else None }, Cmd.none
+        | SetReplacementField(field, text) ->
+            { model with ReplacementContext = model.ReplacementContext |> Option.map (fun c -> editRequest c field text) }, Cmd.none
+        | SaveReplacement id ->
+            try
+                manager.UpdateSource(id, model.ReplacementUrl, ?requestContext = model.ReplacementContext)
+                manager.Resume id
+                flash "下载地址已更新" ({ model with OpenPanel = None; ReplacementUrl = ""; ReplacementContext = None }, Cmd.none)
+            with
+            | :? ArgumentException as e -> userError e.Message model
+            | :? InvalidOperationException as e -> userError e.Message model
+            | _ -> userError "无法保存下载地址" model
         | SetRequestField(field, text) ->
             let context = model.RequestContext
-            let next =
-                match field with
-                | Cookie -> { context with Cookie = text }
-                | Referer -> { context with Referer = text }
-                | UserAgent -> { context with UserAgent = text }
-                | Authorization -> { context with Authorization = text }
-                | SiteUsername -> { context with Username = text }
-                | SitePassword -> { context with Password = text }
-                | ProxyUrl -> { context with ProxyUrl = text }
-                | ProxyUsername -> { context with ProxyUsername = text }
-                | ProxyPassword -> { context with ProxyPassword = text }
+            let next = editRequest context field text
             { model with RequestContext = next }, Cmd.none
         | QueueChanged -> refreshQueues manager model, Cmd.none
         | SelectQueueIndex index ->
@@ -453,17 +538,47 @@ module Workspace =
             | Some choice when Option.map (fun queue -> queue.Id) choice <> model.SelectedQueue ->
                 let selected = choice |> Option.map (fun queue -> queue.Id)
                 let plan = choice |> Option.bind (fun queue -> queue.Plan)
-                refreshQueues manager { model with SelectedQueue = selected; PlanInput = planInput plan }, Cmd.none
+                let kind, exe, args =
+                    match choice |> Option.map _.Completion with
+                    | Some PlaySound -> 1, "", ""
+                    | Some OpenFolder -> 2, "", ""
+                    | Some(RunCommand(exe,args)) -> 3, exe, String.concat "\n" args
+                    | Some ExitRay -> 4, "", ""
+                    | _ -> 0, "", ""
+                refreshQueues manager { model with SelectedQueue = selected; PlanInput = planInput plan; QueueName = ""
+                                                   ActionKind = kind; ActionProgram = exe; ActionArgs = args }, Cmd.none
             | _ -> model, Cmd.none
         | SetQueueName name -> { model with QueueName = name }, Cmd.none
         | CreateQueue ->
             try
                 let queue = manager.CreateQueue model.QueueName
-                let next = { model with SelectedQueue = Some queue.Id; QueueName = ""; PlanInput = emptyPlan }
+                let next = { model with SelectedQueue = Some queue.Id; QueueName = ""; PlanInput = emptyPlan; ActionKind = 0; ActionProgram = ""; ActionArgs = "" }
                 refreshQueues manager next, Cmd.none
             with
             | :? ArgumentException as ex -> userError ex.Message model
             | _ -> userError "无法创建队列" model
+        | RenameQueue ->
+            queueAction (fun () -> model.SelectedQueue |> Option.iter (fun id -> manager.RenameQueue(id, model.QueueName))) model
+        | DeleteQueue ->
+            queueAction (fun () -> model.SelectedQueue |> Option.iter manager.DeleteQueue)
+                { model with SelectedQueue = None; QueueName = ""; PlanInput = emptyPlan }
+        | MoveToQueue(id, index) ->
+            match model.Queues |> List.tryItem index with
+            | Some queue when manager.QueueOf id <> queue.Id ->
+                queueAction (fun () -> manager.MoveToQueue(id, queue.Id)) { model with DetailQueue = queue.Id }
+            | _ -> model, Cmd.none
+        | ChooseAction index -> { model with ActionKind = index }, Cmd.none
+        | SetActionProgram text -> { model with ActionProgram = text }, Cmd.none
+        | SetActionArgs text -> { model with ActionArgs = text }, Cmd.none
+        | SaveAction ->
+            let action =
+                match model.ActionKind with
+                | 1 -> PlaySound | 2 -> OpenFolder | 4 -> ExitRay
+                | 3 ->
+                    let args = if model.ActionArgs = "" then [] else model.ActionArgs.Replace("\r","").Split('\n') |> Array.toList
+                    RunCommand(model.ActionProgram.Trim(), args)
+                | _ -> NoAction
+            queueAction (fun () -> model.SelectedQueue |> Option.iter (fun id -> manager.SetCompletionAction(id, action))) model
         | ToggleQueue
         | StartWaitingTasks ->
             match model.Queues |> List.tryFind (fun queue -> Some queue.Id = model.SelectedQueue) with
@@ -533,7 +648,11 @@ module Workspace =
                     | Some result -> model.ScanResults.Add(info.Id, result)
                     | None -> model.ScanResults.Remove info.Id
                 | TaskRemoved id -> model.ScanResults.Remove id
-            { model with Tasks = tasks; TaskCategories = categories; ScanResults = scans; Quota = manager.Quota }, Cmd.none
+            let chunks =
+                match evt with
+                | TaskUpdated info when model.DetailTask = Some info.Id -> manager.ChunkMap info.Id
+                | _ -> model.DetailChunks
+            { model with Tasks = tasks; DetailChunks = chunks; TaskCategories = categories; ScanResults = scans; Quota = manager.Quota }, Cmd.none
         | RefreshTasks -> refreshQueues manager { model with Tasks = manager.Snapshot() }, Cmd.none
         | ClearStatus -> { model with Status = None; StatusError = false }, Cmd.none
         | SetStatus s -> { model with Status = Some s; StatusError = true }, Cmd.none

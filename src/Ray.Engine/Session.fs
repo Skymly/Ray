@@ -18,6 +18,7 @@ type SessionContext =
     { Info: TaskInfo
       RequestContext: RequestContext
       FileNameOverride: string option
+      ObserveChunks: (unit -> Chunks.Snapshot array) -> unit
       ResolveDestination: string -> string
       Settings: EngineSettings
       Store: TaskStore

@@ -232,6 +232,10 @@ let ``post download scanner preserves literal paths and persists distinct result
     manager.LoadPersisted()
     Assert.Equal(Some expected, manager.ScanOf id |> Option.map _.Status)
     Assert.True manager.ScannerSettings.Enabled
+    File.Delete audit
+    let manual = manager.Rescan(id, CancellationToken.None).GetAwaiter().GetResult()
+    Assert.Equal(expected, manual.Status)
+    Assert.True(File.Exists audit)
 
 [<Fact>]
 let ``quota usage survives restart and new period resumes only quota paused tasks`` () =
@@ -719,3 +723,46 @@ let ``progress notifications outnumber sqlite updates and pause flushes the last
     Assert.Equal(id, restored.Id)
     Assert.Equal(Paused, restored.State)
     Assert.Equal(1472L, restored.Progress.Downloaded)
+
+[<Fact>]
+let ``queue migration preserves order and emits a single completion per batch`` () =
+    let tmp, dest = tempWorkspace ()
+    let settings = { EngineSettings.defaults with SaveDirectory = dest }
+    let db = Path.Combine(tmp, "queue.db")
+    let ids, surviving =
+        use http = new HttpClient()
+        use store = new TaskStore(db)
+        use manager = new DownloadManager(settings, store, http)
+        let q = manager.CreateQueue "Before"
+        let other = manager.CreateQueue "Other"
+        manager.RenameQueue(q.Id, "After")
+        Assert.Contains(manager.Queues(), fun item -> item.Id = q.Id && item.Name = "After")
+        Assert.Throws<ArgumentException>(fun () -> manager.RenameQueue(q.Id, "Other")) |> ignore
+        let add name queue = manager.Add("https://example.test/" + name, dest, queueId = queue, addOnly = true).Id
+        let original = add "a" DownloadQueue.DefaultId
+        let first = add "b" q.Id
+        let second = add "c" q.Id
+        let third = add "d" other.Id
+        manager.MoveToQueue(third, q.Id)
+        manager.MoveInQueue(second, -1)
+        manager.DeleteQueue q.Id
+        let expected = [ original; second; first; third ]
+        Assert.True((expected = (manager.QueueTasks DownloadQueue.DefaultId |> List.map _.Id)), "migration order")
+        manager.SetCompletionAction(DownloadQueue.DefaultId, OpenFolder)
+        let notifications = ConcurrentQueue<DownloadQueue * string>()
+        use subscription = manager.QueueCompleted.Subscribe notifications.Enqueue
+        manager.Register(Http, fun session -> task { File.WriteAllText(session.Info.SavePath, "done") })
+        manager.SetQueueRunning(DownloadQueue.DefaultId, true)
+        Assert.True(SpinWait.SpinUntil((fun () -> notifications.Count = 1), 5000))
+        manager.ResumeAll()
+        let queue, path = Assert.Single(notifications)
+        Assert.Equal(OpenFolder, queue.Completion)
+        Assert.True(File.Exists path)
+        expected, other.Id
+    use http = new HttpClient()
+    use store = new TaskStore(db)
+    use manager = new DownloadManager(settings, store, http)
+    manager.LoadPersisted()
+    Assert.True((ids = (manager.QueueTasks DownloadQueue.DefaultId |> List.map _.Id)), "persisted order")
+    Assert.Equal<Guid>([ DownloadQueue.DefaultId; surviving ], manager.Queues() |> List.map _.Id)
+    Assert.Equal(OpenFolder, (manager.Queues()).Head.Completion)

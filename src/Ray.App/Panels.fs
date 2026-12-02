@@ -7,6 +7,7 @@ open Avalonia.FuncUI.DSL
 open Avalonia.FuncUI.Types
 open Avalonia.Layout
 open Avalonia.Media
+open Ray.Engine
 open Ray.Core
 open Ray.App.UiComponents
 open Ray.App.Workspace
@@ -30,22 +31,36 @@ let private check (label: string) (value: bool) changed =
             | _ -> ())
     ]
 
-let private request model dispatch =
-    let c = model.RequestContext
+let private parameters (c: RequestContext) changed =
     let parameter label key value secret =
         field label (TextBox.create [
             TextBox.text value
             if secret then TextBox.passwordChar '●'
-            TextBox.onTextChanged (fun text -> dispatch (SetRequestField(key, text)))
+            TextBox.onTextChanged (fun text -> changed (key, text))
         ])
     stack 9. [
-        field "文件校验 · SHA-256" (edit "ExpectedSha256" "预期 SHA-256（可选，64 位十六进制）" model.ExpectedSha256 (SetExpectedSha256 >> dispatch))
         title "请求头"
         columns "*,*,*" 10. [ parameter "Cookie" Cookie c.Cookie true; parameter "Referer" Referer c.Referer true; parameter "User-Agent" UserAgent c.UserAgent false ]
         parameter "Authorization" Authorization c.Authorization true
         title "站点与代理凭据"
         columns "*,*" 10. [ parameter "站点 / FTP 用户名" SiteUsername c.Username false; parameter "站点 / FTP 密码" SitePassword c.Password true ]
         columns "*,*,*" 10. [ parameter "代理地址（HTTP/HTTPS）" ProxyUrl c.ProxyUrl false; parameter "代理用户名" ProxyUsername c.ProxyUsername false; parameter "代理密码" ProxyPassword c.ProxyPassword true ]
+    ]
+
+let private request model dispatch =
+    stack 9. [
+        field "文件校验 · SHA-256" (edit "ExpectedSha256" "预期 SHA-256（可选，64 位十六进制）" model.ExpectedSha256 (SetExpectedSha256 >> dispatch))
+        parameters model.RequestContext (SetRequestField >> dispatch)
+    ]
+
+let private replacement id model dispatch =
+    stack 8. [
+        field "新下载地址" (edit "ReplacementUrl" "粘贴新的下载地址" model.ReplacementUrl (SetReplacementUrl >> dispatch))
+        check "替换请求参数（同一站点默认沿用原参数）" model.ReplacementContext.IsSome (EditReplacementContext >> dispatch)
+        match model.ReplacementContext with
+        | Some context -> parameters context (SetReplacementField >> dispatch)
+        | None -> ()
+        button "primary" "保存并继续" "验证源文件并继续下载" (SaveReplacement id) dispatch
     ]
 
 let private queues model dispatch =
@@ -60,6 +75,9 @@ let private queues model dispatch =
                 button "secondary" "创建队列" "创建并选中新队列" CreateQueue dispatch
                 match selected with
                 | Some queue ->
+                    if queue.Id <> DownloadQueue.DefaultId then
+                        button "small" "重命名" "使用左侧输入框中的名称" RenameQueue dispatch
+                        button "small" "删除队列" "将成员按原顺序迁回默认队列" DeleteQueue dispatch
                     let label = if queue.IsRunning then "停止队列" else "启动队列"
                     button "secondary" label label ToggleQueue dispatch
                     if queue.IsRunning then button "secondary" "启动等待任务" "立即启动等待中的任务" StartWaitingTasks dispatch
@@ -82,6 +100,21 @@ let private queues model dispatch =
                     ]
                 ]
             ]
+            columns "Auto,*,Auto" 8. [
+                caption "队列完成后"
+                ComboBox.create [
+                    ComboBox.name "CompletionAction"
+                    ComboBox.dataItems ["无动作"; "播放提示音"; "打开最后完成目录"; "运行命令"; "退出 Ray（倒计时）"]
+                    ComboBox.selectedIndex model.ActionKind
+                    ComboBox.onSelectedIndexChanged (ChooseAction >> dispatch)
+                ]
+                button "secondary" "保存动作" "在队列任务全部完成时执行一次" SaveAction dispatch
+            ]
+            if model.ActionKind = 3 then
+                edit "ActionProgram" "程序路径" model.ActionProgram (SetActionProgram >> dispatch)
+                TextBox.create [ TextBox.acceptsReturn true; TextBox.text model.ActionArgs
+                                 TextBox.placeHolderText "每行一个参数，{file} 表示最后完成的路径"
+                                 TextBox.onTextChanged (SetActionArgs >> dispatch) ]
             check "每个周期重新下载已完成的 HTTP/HLS 任务" input.RedownloadCompleted (SetPlanRedownload >> dispatch)
             caption "计划使用本地时间，在 Ray 运行时触发。重新下载会保留原文件。"
         | None -> caption "在上方选择任务队列，即可设置计划、调整顺序或启停队列。"
@@ -155,6 +188,7 @@ let drawer panel model dispatch =
     let label, hint, (body: IView) =
         match panel with
         | Queues -> "队列管理", "选择队列可调整运行计划", queues model dispatch
+        | RefreshSource id -> "更换链接", "保留任务和保存位置", replacement id model dispatch
         | Request -> "请求参数", "用于本次单个 HTTP、HLS 或 FTP 任务", request model dispatch
         | Categories -> "分类规则", "每行填写 名称 | 扩展名（逗号分隔）| 目录，按顺序匹配", categories model dispatch
         | Batch -> "批量确认", $"共 {model.Drafts.Length} 项，留空沿用分类或默认目录", batch model dispatch

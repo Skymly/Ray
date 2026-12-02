@@ -56,14 +56,15 @@ type private Speedometer() =
 type private Runtime =
     { mutable Info: TaskInfo
       mutable Membership: QueueMembership
-      RequestContext: RequestContext
-      FileNameOverride: string option
-      ContextError: string option
+      mutable RequestContext: RequestContext
+      mutable FileNameOverride: string option
+      mutable ContextError: string option
       mutable Cts: CancellationTokenSource
       mutable Run: Task
       mutable StopAs: TaskState option
       mutable Removed: bool
       mutable DeleteFile: bool
+      mutable ChunkReader: (unit -> Chunks.Snapshot array) option
       Speed: Speedometer }
 
 type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClient, ?timeProvider: TimeProvider,
@@ -72,6 +73,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
     let tasks = Dictionary<TaskId, Runtime>()
     let active = Dictionary<TaskId, Runtime>()
     let events = Event<EngineEvent>()
+    let queueCompleted = Event<DownloadQueue * string>()
     let queueChanged = Event<unit>()
     let limiter = BandwidthLimiter()
     let gate = new SemaphoreSlim(max 1 settings.GlobalConnections, max 1 settings.GlobalConnections)
@@ -185,12 +187,40 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
           StopAs = None
           Removed = false
           DeleteFile = false
+          ChunkReader = None
           Speed = Speedometer() }
 
     let sameUrl (left: string) (right: string) =
         match Uri.TryCreate(left, UriKind.Absolute), Uri.TryCreate(right, UriKind.Absolute) with
         | (true, a), (true, b) when a.Scheme = Uri.UriSchemeHttp || a.Scheme = Uri.UriSchemeHttps || a.Scheme = Uri.UriSchemeFtp -> a.Equals b
         | _ -> String.Equals(left, right, StringComparison.OrdinalIgnoreCase)
+
+    let normalizeSource protocol (trimmed: string) (context: RequestContext) =
+        if (protocol = Http || protocol = Hls) && (RequestContext.tryHttpUri trimmed).IsNone then
+            invalidArg "url" "请输入有效的 HTTP 或 HTTPS 下载地址"
+
+        let trimmed, rawRequest =
+            if protocol = Ftp && context.ProxyUrl <> "" then
+                invalidArg "requestContext" "FTP 暂不支持任务代理，请清空代理配置"
+            if protocol <> Ftp then trimmed, context
+            else
+                match Uri.TryCreate(trimmed, UriKind.Absolute) with
+                | true, uri when uri.Scheme = "ftp" && uri.Host <> "" ->
+                    let clean = UriBuilder(uri, UserName = "", Password = "", Fragment = "")
+                    if uri.UserInfo = "" then clean.Uri.AbsoluteUri, context
+                    elif context.Username <> "" || context.Password <> "" then
+                        invalidArg "requestContext" "请在 FTP 地址或请求参数中选择一处填写凭据"
+                    else
+                        let parts = uri.UserInfo.Split(':', 2)
+                        clean.Uri.AbsoluteUri,
+                        { context with Username = Uri.UnescapeDataString parts[0]
+                                       Password = if parts.Length > 1 then Uri.UnescapeDataString parts[1] else "" }
+                | _ -> invalidArg "url" "请输入有效的 FTP 文件地址"
+        let request =
+            match RequestContext.validate rawRequest with
+            | Ok context -> context
+            | Error message -> invalidArg "requestContext" message
+        trimmed, request
 
     let findDuplicate (url: string) (context: RequestContext) =
         tasks.Values
@@ -213,6 +243,15 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
         match queues.TryGetValue queueId with
         | true, definition -> definition
         | _ -> invalidArg "queueId" "下载队列不存在"
+
+    let validateQueueName exceptId (name: string) =
+        let queueName = if isNull name then "" else name.Trim()
+        if queueName.Length < 1 || queueName.Length > 80 then
+            invalidArg "name" "队列名称需要包含 1–80 个字符"
+
+        if queues.Values |> Seq.exists (fun q -> Some q.Queue.Id <> exceptId && String.Equals(q.Queue.Name, queueName, StringComparison.OrdinalIgnoreCase)) then
+            invalidArg "name" "已存在同名队列"
+        queueName
 
     let runtimesIn queueId =
         tasks.Values
@@ -325,6 +364,8 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
 
     member _.Events = events.Publish
 
+    member _.QueueCompleted = queueCompleted.Publish
+
     member _.QueueChanged = queueChanged.Publish
 
     member _.Register(protocol: Protocol, handler: ProtocolHandler) =
@@ -356,17 +397,57 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
 
     member _.CreateQueue(name: string) =
         lock scheduler (fun () ->
-            let queueName = if isNull name then "" else name.Trim()
-            if queueName.Length < 1 || queueName.Length > 80 then
-                invalidArg "name" "队列名称需要包含 1–80 个字符"
-
-            if queues.Values |> Seq.exists (fun q -> String.Equals(q.Queue.Name, queueName, StringComparison.OrdinalIgnoreCase)) then
-                invalidArg "name" "已存在同名队列"
-
-            let queue = { Id = Guid.NewGuid(); Name = queueName; IsRunning = false; Plan = None }
+            let queueName = validateQueueName None name
+            let queue = { Id = Guid.NewGuid(); Name = queueName; IsRunning = false; Plan = None; Completion = NoAction }
             saveQueueAndMemberships (Some { Queue = queue; EvaluatedThrough = None }) []
             queueChanged.Trigger()
             queue)
+
+    member _.RenameQueue(id, name) =
+        lock scheduler (fun () ->
+            if id = DownloadQueue.DefaultId then invalidArg "id" "默认队列不能重命名"
+            let item = queueDefinition id
+            let name = validateQueueName (Some id) name
+            saveQueueAndMemberships (Some { item with Queue = { item.Queue with Name = name } }) []
+            queueChanged.Trigger())
+
+    member this.MoveToQueue(id, destination) =
+        lock scheduler (fun () ->
+            let queue = (queueDefinition destination).Queue
+            let rt = tasks[id]
+            if rt.Membership.QueueId <> destination then
+                let membership = { rt.Membership with QueueId = destination; Position = nextPosition destination; ManualRun = false }
+                saveQueueAndMemberships None [rt, membership]
+                if rt.Info.State = Running && not queue.IsRunning then stopRun rt Queued
+                queueChanged.Trigger()
+                this.TryStartQueued())
+
+    member this.DeleteQueue(id) =
+        lock scheduler (fun () ->
+            if id = DownloadQueue.DefaultId then invalidArg "id" "默认队列不能删除"
+            queueDefinition id |> ignore
+            let destination = DownloadQueue.DefaultId
+            let start = nextPosition destination
+            let moves =
+                runtimesIn id |> Seq.mapi (fun i rt ->
+                    rt, { rt.Membership with QueueId = destination; Position = start + int64 i; ManualRun = false }) |> Seq.toList
+            queueStore.Save(None, moves |> List.map (fun (rt, m) -> rt.Info.Id, m), deleteQueue = id)
+            let running = (queueDefinition destination).Queue.IsRunning
+            for rt, membership in moves do
+                rt.Membership <- membership
+                if rt.Info.State = Running && not running then stopRun rt Queued
+            queues.Remove id |> ignore
+            queueChanged.Trigger()
+            this.TryStartQueued())
+
+    member _.SetCompletionAction(id, action) =
+        lock scheduler (fun () ->
+            match action with
+            | RunCommand(exe, _) when String.IsNullOrWhiteSpace exe -> invalidArg "action" "请输入命令的程序路径"
+            | _ -> ()
+            let item = queueDefinition id
+            saveQueueAndMemberships (Some { item with Queue = { item.Queue with Completion = action } }) []
+            queueChanged.Trigger())
 
     member _.MoveInQueue(id: TaskId, offset: int) =
         lock scheduler (fun () ->
@@ -544,6 +625,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
             { Info = rt.Info
               RequestContext = rt.RequestContext
               FileNameOverride = Option.orElse rt.FileNameOverride rt.Membership.RepeatFileName
+              ObserveChunks = fun reader -> lock rt (fun () -> rt.ChunkReader <- Some reader)
               ResolveDestination = fun suggested ->
                   lock scheduler (fun () ->
                       if rt.FileNameOverride.IsSome || rt.Membership.RepeatFileName.IsSome
@@ -632,7 +714,13 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                             saveQueueAndMemberships None [ rt, { rt.Membership with ManualRun = false } ]
 
                         publish rt
+                        if state = Completed && not closing then
+                            let queue = (queueDefinition rt.Membership.QueueId).Queue
+                            if queue.Completion <> NoAction && runtimesIn queue.Id |> Seq.forall (fun memberRt ->
+                                memberRt.Info.State = Completed || memberRt.Info.State = Canceled) then
+                                queueCompleted.Trigger(queue, rt.Info.SavePath)
                 finally
+                    rt.ChunkReader <- None
                     active.Remove id |> ignore
                     cts.Dispose()
                     rt.Cts <- null
@@ -678,31 +766,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
             let selectedQueue = defaultArg queueId DownloadQueue.DefaultId
             queueDefinition selectedQueue |> ignore
             let protocol = protocol |> Option.defaultWith (fun () -> ProtocolDetect.fromUrl trimmed)
-            if (protocol = Http || protocol = Hls) && (RequestContext.tryHttpUri trimmed).IsNone then
-                invalidArg "url" "请输入有效的 HTTP 或 HTTPS 下载地址"
-
-            let trimmed, rawRequest =
-                let context = defaultArg requestContext RequestContext.empty
-                if protocol = Ftp && context.ProxyUrl <> "" then
-                    invalidArg "requestContext" "FTP 暂不支持任务代理，请清空代理配置"
-                if protocol <> Ftp then trimmed, context
-                else
-                    match Uri.TryCreate(trimmed, UriKind.Absolute) with
-                    | true, uri when uri.Scheme = "ftp" && uri.Host <> "" ->
-                        let clean = UriBuilder(uri, UserName = "", Password = "", Fragment = "")
-                        if uri.UserInfo = "" then clean.Uri.AbsoluteUri, context
-                        elif context.Username <> "" || context.Password <> "" then
-                            invalidArg "requestContext" "请在 FTP 地址或请求参数中选择一处填写凭据"
-                        else
-                            let parts = uri.UserInfo.Split(':', 2)
-                            clean.Uri.AbsoluteUri,
-                            { context with Username = Uri.UnescapeDataString parts[0]
-                                           Password = if parts.Length > 1 then Uri.UnescapeDataString parts[1] else "" }
-                    | _ -> invalidArg "url" "请输入有效的 FTP 文件地址"
-            let request =
-                match RequestContext.validate rawRequest with
-                | Ok context -> context
-                | Error message -> invalidArg "requestContext" message
+            let trimmed, request = normalizeSource protocol trimmed (defaultArg requestContext RequestContext.empty)
 
             match findDuplicate trimmed request with
             | Some _ -> invalidOp "任务已在列表中"
@@ -750,6 +814,68 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
             queueChanged.Trigger()
             this.TryStartQueued()
             rt.Info)
+
+    member _.ChunkMap(id: TaskId) =
+        lock scheduler (fun () ->
+            match tasks.TryGetValue id with
+            | true, rt when rt.Info.Protocol = Http ->
+                match lock rt (fun () -> rt.ChunkReader) with
+                | Some read -> read ()
+                | None ->
+                    store.LoadChunks id |> Seq.sortBy _.Offset |> Seq.map (fun c ->
+                        { Chunks.Snapshot.Offset = c.Offset; Chunks.Size = c.Length
+                          Chunks.WrittenBytes = if c.Completed then c.Length else 0L
+                          Chunks.Activity = if c.Completed then Chunks.Written else Chunks.Pending }) |> Seq.toArray
+            | _ -> [||])
+
+    member private _.LocalTask(id: TaskId) =
+        lock scheduler (fun () ->
+            let info = tasks[id].Info
+            if info.State = Running || info.State = Queued then invalidOp "请先暂停任务或等待下载完成"
+            info)
+
+    member this.HashFile(id: TaskId, ct: CancellationToken) = task {
+        let info = this.LocalTask id
+        use stream = new FileStream(info.SavePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536,
+                                    FileOptions.Asynchronous ||| FileOptions.SequentialScan)
+        let! bytes = Security.Cryptography.SHA256.HashDataAsync(stream, ct)
+        return Convert.ToHexString bytes
+    }
+
+    member this.Rescan(id: TaskId, ct: CancellationToken) = task {
+        let info = this.LocalTask id
+        let settings = this.ScannerSettings
+        if not settings.Enabled then invalidOp "请先在下载工具中启用本地扫描器"
+        let! result = FileScanner.scan settings info.SavePath ct
+        lock scheduler (fun () ->
+            match tasks.TryGetValue id with
+            | true, rt when rt.Info = info && not closing ->
+                store.SaveScan(id, JsonSerializer.Serialize result)
+                emit (TaskUpdated rt.Info)
+            | _ -> ())
+        return result
+    }
+
+    member _.UpdateSource(id: TaskId, url: string, ?requestContext: RequestContext) =
+        lock scheduler (fun () ->
+            let rt = tasks[id]
+            if active.ContainsKey id || not (List.contains rt.Info.State [Paused; Failed]) || rt.Info.Protocol = Torrent then
+                invalidOp "只能更换已暂停或失败的 HTTP、FTP 或 HLS 任务地址"
+            let retained =
+                match Uri.TryCreate(rt.Info.Url, UriKind.Absolute), Uri.TryCreate(url, UriKind.Absolute) with
+                | (true, oldUri), (true, newUri) when RequestContext.sameOrigin oldUri newUri -> rt.RequestContext
+                | _ -> RequestContext.empty
+            let url, context = normalizeSource rt.Info.Protocol (url.Trim()) (defaultArg requestContext retained)
+            if tasks.Values |> Seq.exists (fun other ->
+                other.Info.Id <> id && sameUrl url other.Info.Url && other.RequestContext.HlsVariantUrl = context.HlsVariantUrl
+                && other.Info.State <> Completed && other.Info.State <> Canceled) then invalidOp "任务已在列表中"
+            let name = Path.GetFileName rt.Info.SavePath
+            store.UpdateSource(id, url, context, name)
+            rt.RequestContext <- context
+            rt.ContextError <- None
+            rt.FileNameOverride <- Some name
+            withInfo rt (fun info -> { info with Url = url })
+            emit (TaskUpdated rt.Info))
 
     member _.Pause(id: TaskId) =
         lock scheduler (fun () ->

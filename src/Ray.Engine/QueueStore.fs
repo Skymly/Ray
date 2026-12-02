@@ -11,11 +11,38 @@ type QueuePlan =
       RepeatEvery: TimeSpan option
       RedownloadCompleted: bool }
 
+type CompletionAction =
+    | NoAction
+    | PlaySound
+    | OpenFolder
+    | RunCommand of executable: string * arguments: string list
+    | ExitRay
+
+module CompletionAction =
+    let encode action =
+        let parts =
+            match action with
+            | NoAction -> ["none"]
+            | PlaySound -> ["sound"]
+            | OpenFolder -> ["folder"]
+            | ExitRay -> ["exit"]
+            | RunCommand(exe, args) -> "command" :: exe :: args
+        System.Text.Json.JsonSerializer.Serialize(List.toArray parts)
+
+    let decode json =
+        match System.Text.Json.JsonSerializer.Deserialize<string array>(json: string) |> Array.toList with
+        | ["sound"] -> PlaySound
+        | ["folder"] -> OpenFolder
+        | ["exit"] -> ExitRay
+        | "command" :: exe :: args -> RunCommand(exe, args)
+        | _ -> NoAction
+
 type DownloadQueue =
     { Id: Guid
       Name: string
       IsRunning: bool
-      Plan: QueuePlan option }
+      Plan: QueuePlan option
+      Completion: CompletionAction }
 
 module DownloadQueue =
     let DefaultId = Guid.Empty
@@ -118,6 +145,7 @@ type internal QueueStore(dbPath: string) =
             """
         parameter schema "$default" (DownloadQueue.DefaultId.ToString("N"))
         schema.ExecuteNonQuery() |> ignore
+        addColumn "download_queues" "completion" "TEXT"
         addColumn "download_queues" "redownload_completed" "INTEGER NOT NULL DEFAULT 0"
         addColumn "queue_membership" "repeat_file_name" "TEXT"
 
@@ -126,13 +154,14 @@ type internal QueueStore(dbPath: string) =
         command.Transaction <- transaction
         command.CommandText <-
             """
-            INSERT INTO download_queues (id, name, running, start_at, stop_at, repeat_ticks, evaluated_through, redownload_completed)
-            VALUES ($id, $name, $running, $start, $stop, $repeat, $through, $redownload)
+            INSERT INTO download_queues (id, name, running, start_at, stop_at, repeat_ticks, evaluated_through, redownload_completed, completion)
+            VALUES ($id, $name, $running, $start, $stop, $repeat, $through, $redownload, $completion)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name, running=excluded.running, start_at=excluded.start_at,
                 stop_at=excluded.stop_at, repeat_ticks=excluded.repeat_ticks, evaluated_through=excluded.evaluated_through,
-                redownload_completed=excluded.redownload_completed;
+                redownload_completed=excluded.redownload_completed, completion=excluded.completion;
             """
         parameter command "$id" (definition.Queue.Id.ToString("N"))
+        parameter command "$completion" (CompletionAction.encode definition.Queue.Completion)
         parameter command "$name" definition.Queue.Name
         parameter command "$running" (if definition.Queue.IsRunning then 1 else 0)
         parameter command "$start" (definition.Queue.Plan |> Option.map _.StartAt |> dateValue)
@@ -185,7 +214,7 @@ type internal QueueStore(dbPath: string) =
 
     member _.LoadQueues() =
         use command = connection.CreateCommand()
-        command.CommandText <- "SELECT id, name, running, start_at, stop_at, repeat_ticks, evaluated_through, redownload_completed FROM download_queues"
+        command.CommandText <- "SELECT id, name, running, start_at, stop_at, repeat_ticks, evaluated_through, redownload_completed, completion FROM download_queues"
         use reader = command.ExecuteReader()
 
         [ while reader.Read() do
@@ -202,7 +231,8 @@ type internal QueueStore(dbPath: string) =
                       { Id = Guid.Parse(reader.GetString 0)
                         Name = reader.GetString 1
                         IsRunning = reader.GetInt64 2 <> 0L
-                        Plan = plan }
+                        Plan = plan
+                        Completion = if reader.IsDBNull 8 then NoAction else CompletionAction.decode (reader.GetString 8) }
                     EvaluatedThrough = readDate reader 6 } ]
 
     member _.LoadMembership() =
@@ -220,13 +250,19 @@ type internal QueueStore(dbPath: string) =
                     RepeatFileName = if reader.IsDBNull 5 then None else Some(reader.GetString 5) } ]
         |> Map.ofList
 
-    member _.Save(definition: QueueDefinition option, memberships: (TaskId * QueueMembership) list, ?resetTasks: TaskInfo list) =
+    member _.Save(definition: QueueDefinition option, memberships: (TaskId * QueueMembership) list, ?resetTasks: TaskInfo list, ?deleteQueue: Guid) =
         use transaction = connection.BeginTransaction()
         definition |> Option.iter (writeDefinition transaction)
         for membership in memberships do
             writeMember transaction membership
         for info in defaultArg resetTasks [] do
             resetForRedownload transaction info
+        for id in Option.toList deleteQueue do
+            use delete = connection.CreateCommand()
+            delete.Transaction <- transaction
+            delete.CommandText <- "DELETE FROM download_queues WHERE id=$id"
+            parameter delete "$id" (id.ToString("N"))
+            delete.ExecuteNonQuery() |> ignore
         transaction.Commit()
 
     interface IDisposable with

@@ -7,6 +7,14 @@ module Chunks =
           Length: int64
           Completed: bool }
 
+    type Activity = Pending | Transferring | Written
+
+    type Snapshot =
+        { Offset: int64
+          Size: int64
+          WrittenBytes: int64
+          Activity: Activity }
+
     let split (total: int64) (chunkSize: int) =
         if total <= 0L then
             []

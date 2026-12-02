@@ -40,6 +40,7 @@ let private actions model dispatch (info: TaskInfo) (scan: ScanOutcome option) =
             let safeToOpen = scan |> Option.forall (fun result -> result.Status <> "threat")
             if safeToOpen && (info.State = Completed || File.Exists info.SavePath || Directory.Exists info.SavePath) then
                 action "打开" "打开下载的文件" (OpenItem info.SavePath)
+            action (if model.DetailTask = Some info.Id then "收起" else "详情") "任务详情与文件校验" (ToggleDetail info.Id)
             action "文件夹" "在文件资源管理器中显示" (RevealItem info.SavePath)
             action "复制链接" "复制完整来源链接" (CopyUrl info.Url)
             action "删除" "选择如何删除此任务" (AskRemove info.Id)
@@ -57,6 +58,69 @@ let private notices (info: TaskInfo) (scan: ScanOutcome option) =
     | Some a, Some b when a.Contains(b, StringComparison.OrdinalIgnoreCase) -> [a]
     | Some a, Some b when b.Contains(a, StringComparison.OrdinalIgnoreCase) -> [b]
     | _ -> List.choose id [error; scanner]
+
+let private details model dispatch (info: TaskInfo) source =
+    let line value =
+        TextBlock.create [
+            TextBlock.text value
+            TextBlock.fontSize 12.
+            TextBlock.textWrapping TextWrapping.Wrap
+        ]
+    let queue = model.Queues |> List.tryFind (fun q -> q.Id = model.DetailQueue) |> Option.map _.Name |> Option.defaultValue ""
+    let category = model.TaskCategories.TryFind info.Id |> Option.defaultValue "未分类"
+    let created = info.CreatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
+    let average = int64 (float info.Progress.Downloaded / max 1. (DateTimeOffset.UtcNow - info.CreatedAt).TotalSeconds)
+    stack 5. [
+        line $"来源  {source}"
+        line $"位置  {info.SavePath}"
+        line $"{Format.protocol info.Protocol} · {category} · {queue} · 创建于 {created}"
+        line $"当前 {Format.speed info.Progress.BytesPerSecond} · 自创建平均 {Format.speed average}"
+        columns "Auto,*" 6. [
+            caption "移至队列"
+            ComboBox.create [
+                ComboBox.name "TaskQueue"
+                ComboBox.dataItems (model.Queues |> List.map _.Name)
+                ComboBox.selectedIndex (model.Queues |> List.tryFindIndex (fun q -> q.Id = model.DetailQueue) |> Option.defaultValue -1)
+                ComboBox.onSelectedIndexChanged (fun index -> dispatch (MoveToQueue(info.Id, index)))
+            ]
+        ]
+        if info.Protocol = Http then
+            caption "HTTP 分块 · 已完成 / 下载中 / 待下载"
+            let chunks = model.DetailChunks
+            if chunks.Length = 0 then caption "此任务尚无分块记录"
+            else
+                let groups = chunks |> Array.chunkBySize ((chunks.Length + 47) / 48)
+                Grid.create [
+                    Grid.name "ChunkMap"
+                    Grid.columnDefinitions (String.concat "," (List.replicate groups.Length "*"))
+                    Grid.columnSpacing 2.
+                    Grid.children [
+                        for i, group in Array.indexed groups do
+                            let live = group |> Array.exists (fun c -> c.Activity = Chunks.Transferring)
+                            let written = group |> Array.sumBy _.WrittenBytes
+                            let total = group |> Array.sumBy _.Size
+                            let color = if live then Theme.blue elif written = total then Theme.green else Theme.line
+                            Border.create [ Grid.column i; Border.height 9.; Border.cornerRadius 2.; Border.background color
+                                            Border.tip $"{Format.bytes group[0].Offset} · {Format.bytes written} / {Format.bytes total}" ]
+                    ]
+                ]
+        if info.State = Paused || info.State = Failed || info.State = Completed || info.State = Canceled then
+            columns "*,Auto" 8. [
+                edit "DetailExpected" "预期 SHA-256（可选）" model.DetailExpected (SetDetailExpected >> dispatch)
+                row 4. [
+                    if model.DetailBusy then caption "处理中…"
+                    else
+                        if File.Exists info.SavePath then button "small" "计算 SHA-256" "读取本地文件并计算 SHA-256" (HashFile info.Id) dispatch
+                        if model.ScannerEnabled then button "small" "重新扫描" "运行已配置的本地扫描器" (Rescan info.Id) dispatch
+                    if (info.State = Failed || info.State = Paused) && info.Protocol <> Torrent then
+                        button "small" "更换链接" "保留任务并更新来源" (EditSource info.Id) dispatch
+                ]
+            ]
+            if model.DetailDigest <> "" then
+                line model.DetailDigest
+                if model.DetailExpected <> "" then
+                    line (if String.Equals(model.DetailExpected, model.DetailDigest, StringComparison.OrdinalIgnoreCase) then "SHA-256 校验通过" else "SHA-256 不匹配")
+    ]
 
 let view model dispatch (info: TaskInfo) =
     let pct = Progress.percent info.Progress
@@ -120,7 +184,7 @@ let view model dispatch (info: TaskInfo) =
                 ]
                 TextBlock.create [
                     TextBlock.text source
-                    TextBlock.tip info.Url
+                    TextBlock.tip source
                     TextBlock.fontSize 11.
                     TextBlock.foreground Theme.muted
                     TextBlock.textTrimming TextTrimming.CharacterEllipsis
@@ -130,6 +194,7 @@ let view model dispatch (info: TaskInfo) =
             ]
             actions model dispatch info scan
         ]
+        if model.DetailTask = Some info.Id then details model dispatch info source
         for note in notices info scan do
             let warning = info.State = Paused || (scan |> Option.exists (fun s -> s.Status = "pending"))
             Border.create [

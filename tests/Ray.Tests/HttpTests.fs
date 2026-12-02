@@ -457,9 +457,13 @@ let ``server names use categories and collision reservation while explicit paths
 [<InlineData("truncated")>]
 [<InlineData("legacy")>]
 [<InlineData("last-modified")>]
+[<InlineData("refresh-same")>]
+[<InlineData("refresh-changed")>]
 let ``resume after same length source changes never completes a mixed file`` (scenario: string) =
     let tmp = Path.Combine(Path.GetTempPath(), "ray-tests", Guid.NewGuid().ToString("N"))
     let db = Path.Combine(tmp, "ray.db")
+    let refresh = scenario.StartsWith("refresh-")
+    let changed = List.contains scenario ["changed"; "last-modified"; "refresh-changed"]
     let first = Array.create 128_000 0x41uy
     let second = Array.create 128_000 0x42uy
     let mutable version = 0
@@ -506,9 +510,19 @@ let ``resume after same length source changes never completes a mixed file`` (sc
             Assert.True(SpinWait.SpinUntil((fun () ->
                 manager.Snapshot() |> List.exists (fun info -> info.Id = added.Id && info.State = Paused)), 5000))
             release.Set()
+            if refresh then
+                let replacement = origin + "/refreshed?signature=test-only"
+                manager.UpdateSource(added.Id, replacement)
+                Assert.Equal(replacement, (Assert.Single(store.LoadAll())).Url)
+                if OperatingSystem.IsWindows() then
+                    use audit = new SqliteConnection($"Data Source={db};Pooling=False")
+                    audit.Open()
+                    use cmd = audit.CreateCommand()
+                    cmd.CommandText <- "SELECT url FROM tasks JOIN request_options ON tasks.id=task_id WHERE protected_source IS NOT NULL"
+                    Assert.Equal(origin + "/refreshed", cmd.ExecuteScalar() :?> string)
             if scenario = "legacy" then store.SaveHttpSource(added.Id, None)
             added.Id, (manager.Snapshot() |> List.find (fun info -> info.Id = added.Id)).SavePath
-        if scenario = "changed" || scenario = "last-modified" then Volatile.Write(&version, 1)
+        if changed then Volatile.Write(&version, 1)
         if scenario = "missing" then File.Delete savedPath
         if scenario = "truncated" then
             use file = File.OpenWrite savedPath
@@ -523,13 +537,15 @@ let ``resume after same length source changes never completes a mixed file`` (sc
         Assert.True(SpinWait.SpinUntil((fun () -> List.contains (current ()).State [ Completed; Failed ]), 5000))
         let completed = current ()
         Assert.True(completed.State = Completed, defaultArg completed.Error "not completed")
+        Assert.Equal(savedPath, completed.SavePath)
+        if refresh then Assert.Contains(server.Requests, fun request -> request.Target = "/refreshed?signature=test-only")
         let actual = File.ReadAllBytes completed.SavePath
         Assert.True(actual = first || actual = second,
                     $"Completed file mixes source versions: first={actual[0]}, second={actual[64000]}")
         Assert.Equal(128_000L, completed.Progress.Downloaded)
-        if scenario = "changed" || scenario = "last-modified" then Assert.Equal<byte>(second, actual)
+        if changed then Assert.Equal<byte>(second, actual)
         else Assert.Equal<byte>(first, actual)
-        if scenario = "unchanged" then
+        if scenario = "unchanged" || scenario = "refresh-same" then
             Assert.Equal(1, server.Requests |> Array.filter (fun request -> request.Headers.TryFind "range" = Some "bytes=0-63999") |> Array.length)
     finally
         release.Set()

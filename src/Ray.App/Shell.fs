@@ -31,3 +31,14 @@ module Shell =
                     openPath dir
         with _ ->
             ()
+
+
+    [<Runtime.InteropServices.DllImport("user32.dll")>]
+    extern bool private MessageBeep(uint32 kind)
+
+    let completionSound () = MessageBeep(0u) |> ignore
+
+    let commandStart exe (args: string list) (path: string) =
+        let start = ProcessStartInfo(FileName = exe, UseShellExecute = false)
+        for arg in args do start.ArgumentList.Add(arg.Replace("{file}", path, StringComparison.Ordinal))
+        start

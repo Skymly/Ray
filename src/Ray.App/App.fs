@@ -101,7 +101,57 @@ type MainWindow(manager: DownloadManager, saveSettings: EngineSettings -> unit) 
           yield! Links.parse (DataTransferExtensions.TryGetText transfer) ]
         |> List.distinct
 
+    let mutable exitPrompt: Window option = None
+
+    let confirmExit (queue: DownloadQueue) =
+        match exitPrompt with
+        | Some prompt -> prompt.Activate()
+        | None ->
+            this.Show()
+            this.WindowState <- WindowState.Normal
+            this.Activate()
+            let prompt = Window(Title = "Ray · 队列完成", Width = 390., SizeToContent = SizeToContent.Height,
+                                CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner)
+            let panel = StackPanel(Margin = Thickness 16., Spacing = 10.)
+            let message = TextBlock(TextWrapping = Media.TextWrapping.Wrap)
+            let cancel = Button(Content = "取消退出")
+            let mutable seconds = 10
+            let display () = message.Text <- $"「{queue.Name}」已完成。Ray 将在 {seconds} 秒后退出。"
+            let timer = Threading.DispatcherTimer(Interval = TimeSpan.FromSeconds 1.)
+            cancel.Click.Add(fun _ -> prompt.Close())
+            timer.Tick.Add(fun _ ->
+                seconds <- seconds - 1
+                display ()
+                if seconds = 0 then
+                    prompt.Close()
+                    match Application.Current.ApplicationLifetime with
+                    | :? IClassicDesktopStyleApplicationLifetime as desktop -> desktop.Shutdown()
+                    | _ -> this.Close())
+            prompt.Closed.Add(fun _ -> timer.Stop(); exitPrompt <- None)
+            panel.Children.Add message
+            panel.Children.Add cancel
+            prompt.Content <- panel
+            exitPrompt <- Some prompt
+            display ()
+            prompt.Show this
+            timer.Start()
+
+    let onCompletion (queue: DownloadQueue, path: string) =
+        Threading.Dispatcher.UIThread.Post(fun () ->
+            try
+                match queue.Completion with
+                | NoAction -> ()
+                | PlaySound -> Shell.completionSound ()
+                | OpenFolder -> Shell.openPath (if IO.Directory.Exists path then path else IO.Path.GetDirectoryName path)
+                | RunCommand(exe, args) ->
+                    use child = Diagnostics.Process.Start(Shell.commandStart exe args path)
+                    ()
+                | ExitRay -> confirmExit queue
+            with _ -> interaction.Trigger(Workspace.SetStatus "队列完成动作执行失败，请检查程序或目录"))
+
     do
+        let completion = manager.QueueCompleted.Subscribe onCompletion
+        this.Closed.Add(fun _ -> completion.Dispose())
         base.Title <- "Ray"
         base.Width <- 1080.
         base.Height <- 740.
@@ -190,7 +240,6 @@ type App() =
         manager.Register(Ftp, Ray.Ftp.FtpDownload.start)
         manager.Register(Hls, HlsDownload.start)
         manager.Register(Torrent, TorrentDownload.start torrentEngine)
-        manager.LoadPersisted()
 
     override this.Initialize() =
         Theme.install this
@@ -199,6 +248,7 @@ type App() =
         match this.ApplicationLifetime with
         | :? IClassicDesktopStyleApplicationLifetime as desktop ->
             desktop.MainWindow <- MainWindow(manager, SettingsStore.save)
+            manager.LoadPersisted()
 
             let bridgeCancellation = new Threading.CancellationTokenSource()
             let bridge =

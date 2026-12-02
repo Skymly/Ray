@@ -243,6 +243,17 @@ module HttpDownload =
                     let leases =
                         ResizeArray(chunks |> List.map (fun chunk ->
                             { Chunk = chunk; Cursor = chunk.Offset; WritingUntil = chunk.Offset; Active = false }))
+                    ctx.ObserveChunks(fun () ->
+                        lock sync (fun () ->
+                            leases |> Seq.sortBy (fun lease -> lease.Chunk.Offset)
+                            |> Seq.map (fun lease ->
+                                { Chunks.Snapshot.Offset = lease.Chunk.Offset
+                                  Chunks.Size = lease.Chunk.Length
+                                  Chunks.WrittenBytes = if lease.Chunk.Completed then lease.Chunk.Length else lease.Cursor - lease.Chunk.Offset
+                                  Chunks.Activity =
+                                    if lease.Chunk.Completed then Chunks.Written
+                                    elif lease.Active then Chunks.Transferring
+                                    else Chunks.Pending }) |> Seq.toArray))
                     let mutable nextIndex = (chunks |> List.map (fun c -> c.Index) |> List.max) + 1
                     let acquire () =
                         lock sync (fun () ->

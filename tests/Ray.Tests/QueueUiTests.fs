@@ -75,6 +75,19 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
 
         try
             dispatch ()
+            store.SaveChunks(original.Id, [ { Index = 0; Offset = 0L; Length = 13L; Completed = true } ])
+            click "详情"
+            Assert.Single(controls<Grid> window |> Seq.filter (fun grid -> grid.Name = "ChunkMap")) |> ignore
+            click "计算 SHA-256"
+            let digest = Convert.ToHexString(Security.Cryptography.SHA256.HashData(File.ReadAllBytes original.SavePath))
+            let shows text = controls<TextBlock> window |> Seq.exists (fun label -> label.Text = text)
+            Assert.True(SpinWait.SpinUntil((fun () -> dispatch (); shows digest), 5000))
+            edit "预期 SHA-256（可选）" "0000"
+            Assert.True(shows "SHA-256 不匹配")
+            edit "预期 SHA-256（可选）" (digest.ToLowerInvariant())
+            Assert.True(shows "SHA-256 校验通过")
+            click "收起"
+            Assert.Empty(controls<Grid> window |> Seq.filter (fun grid -> grid.Name = "ChunkMap"))
             let selector = controls<ComboBox> window |> Seq.find (fun control -> control.Name = "QueueSelector")
             selector.SelectedIndex <- 2
             dispatch ()
@@ -94,9 +107,16 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
             Assert.True plan.RedownloadCompleted
             Assert.False((getQueue ()).IsRunning)
 
+            manager.SetCompletionAction(queue.Id, ExitRay)
             clock.Advance(TimeSpan.FromMinutes 1.)
             let current () = Assert.Single(manager.QueueTasks queue.Id)
             Assert.True(SpinWait.SpinUntil((fun () -> (current ()).SavePath <> original.SavePath && (current ()).State = Completed), 6000))
+            Assert.True(SpinWait.SpinUntil((fun () -> dispatch (); window.OwnedWindows.Count > 0), 3000))
+            let prompt = window.OwnedWindows |> Seq.exactlyOne
+            let cancel = controls<Button> prompt |> Seq.find (fun b -> Object.Equals(b.Content, "取消退出"))
+            cancel.RaiseEvent(RoutedEventArgs(Button.ClickEvent))
+            dispatch ()
+            Assert.Empty(window.OwnedWindows)
             Assert.Equal("queue fixture", File.ReadAllText original.SavePath)
             Assert.Equal("queue fixture", File.ReadAllText((current ()).SavePath))
             clock.Advance(TimeSpan.FromMinutes 1.)

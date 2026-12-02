@@ -131,6 +131,23 @@ type TaskStore(dbPath: string) =
 
     let secretPurpose id field = $"tasks/{TaskId.toString id}/{field}"
 
+    let protectSource id (url: string) context =
+        let protectedContext =
+            if context = RequestContext.empty then null
+            else
+                JsonSerializer.SerializeToUtf8Bytes context
+                |> UserSecrets.protect (secretPurpose id "context")
+
+        let storedSource, protectedSource =
+            match Uri.TryCreate(url, UriKind.Absolute) with
+            | true, uri when OperatingSystem.IsWindows() && (uri.Scheme = "http" || uri.Scheme = "https" || uri.Scheme = "ftp")
+                             && (uri.Query <> "" || uri.Fragment <> "") ->
+                let sealedUrl = Encoding.UTF8.GetBytes url |> UserSecrets.protect (secretPurpose id "source")
+                uri.GetLeftPart UriPartial.Path, sealedUrl
+            | _ -> url, null
+
+        storedSource, protectedSource, protectedContext
+
     let readProtectedSource (reader: SqliteDataReader) index id =
         if reader.IsDBNull index then None
         else
@@ -234,19 +251,7 @@ type TaskStore(dbPath: string) =
     member _.Upsert(info: TaskInfo, context: RequestContext, queueId: Guid, position: int64, held: bool,
                     ?fileNameOverride: string, ?expectedSha256: string, ?category: string,
                     ?directoryOverride: string, ?categoryChoice: string) =
-        let protectedContext =
-            if context = RequestContext.empty then null
-            else
-                JsonSerializer.SerializeToUtf8Bytes context
-                |> UserSecrets.protect (secretPurpose info.Id "context")
-
-        let storedSource, protectedSource =
-            match Uri.TryCreate(info.Url, UriKind.Absolute) with
-            | true, uri when OperatingSystem.IsWindows() && (uri.Scheme = "http" || uri.Scheme = "https")
-                             && (uri.Query <> "" || uri.Fragment <> "") ->
-                let sealedUrl = Encoding.UTF8.GetBytes info.Url |> UserSecrets.protect (secretPurpose info.Id "source")
-                uri.GetLeftPart UriPartial.Path, sealedUrl
-            | _ -> info.Url, null
+        let storedSource, protectedSource, protectedContext = protectSource info.Id info.Url context
 
         lock sync (fun () ->
             // The native host can acknowledge the task immediately after this commit.
@@ -298,6 +303,27 @@ type TaskStore(dbPath: string) =
                 transaction.Commit()
             finally
                 exec "PRAGMA synchronous=NORMAL;")
+
+    member _.UpdateSource(id: TaskId, url: string, context: RequestContext, fileName: string) =
+        let plain, source, options = protectSource id url context
+        lock sync (fun () ->
+            use tx = conn.BeginTransaction()
+            use cmd = conn.CreateCommand()
+            cmd.Transaction <- tx
+            cmd.CommandText <- """
+                UPDATE tasks SET url=$url WHERE id=$id;
+                INSERT INTO request_options(task_id,protected_context,protected_source,file_name_override)
+                VALUES($id,$options,$source,$name) ON CONFLICT(task_id) DO UPDATE SET
+                protected_context=excluded.protected_context,protected_source=excluded.protected_source,
+                file_name_override=excluded.file_name_override
+                """
+            add cmd "$id" (TaskId.toString id)
+            add cmd "$url" plain
+            add cmd "$options" options
+            add cmd "$source" source
+            add cmd "$name" fileName
+            cmd.ExecuteNonQuery() |> ignore
+            tx.Commit())
 
     member _.LoadRequestOptions(id: TaskId) =
         lock sync (fun () ->
