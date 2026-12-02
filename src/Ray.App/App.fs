@@ -9,7 +9,8 @@ open Avalonia.FuncUI.Elmish
 open Avalonia.Input
 open Avalonia.Input.Platform
 open Avalonia.Platform.Storage
-open Avalonia.Themes.Fluent
+open Avalonia.Interactivity
+open Avalonia.VisualTree
 open global.Elmish
 open Ray.Core
 open Ray.Engine
@@ -19,6 +20,15 @@ open Ray.Torrent
 
 type MainWindow(manager: DownloadManager, saveSettings: EngineSettings -> unit) as this =
     inherit HostWindow()
+
+    let interaction = Event<Workspace.Msg>()
+    let mutable tools: DownloadToolsWindow option = None
+    let mutable hovering = false
+
+    let showDropHint value =
+        if hovering <> value then
+            hovering <- value
+            interaction.Trigger(Workspace.DragChanged value)
 
     let pickFolder () =
         task {
@@ -66,57 +76,76 @@ type MainWindow(manager: DownloadManager, saveSettings: EngineSettings -> unit) 
                     return Some text
         }
 
+    let clipboard = ClipboardWatcher(this, manager.ReadPreference "clipboard.enabled" = Some "true", readClipboard)
+
     let copyText (text: string) =
+        clipboard.Suppress text
         match this.Clipboard with
         | null -> ()
         | cb -> ClipboardExtensions.SetTextAsync(cb, text) |> ignore
 
     let tryAdd (url: string) =
         try
-            manager.Add(url, manager.Settings.SaveDirectory) |> ignore
+            manager.Add(url, "") |> ignore
         with _ ->
             ()
 
+    let dropSources transfer =
+        [ match DataTransferExtensions.TryGetFiles transfer with
+          | null -> ()
+          | files ->
+              for file in files do
+                  let path = file.TryGetLocalPath()
+                  if not (isNull path) && path.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase) then
+                      yield path
+          yield! Links.parse (DataTransferExtensions.TryGetText transfer) ]
+        |> List.distinct
+
     do
         base.Title <- "Ray"
-        base.Width <- 980.0
-        base.Height <- 680.0
-        base.MinWidth <- 760.0
-        base.MinHeight <- 440.0
+        base.Width <- 1080.
+        base.Height <- 740.
+        base.MinWidth <- 840.
+        base.MinHeight <- 520.
+        let mutable compact = false
+        this.SizeChanged.Add(fun e ->
+            let next = e.NewSize.Width < 960.
+            if compact <> next then
+                compact <- next
+                interaction.Trigger(Workspace.SetCompactComposer next))
+        this.AddHandler(
+            InputElement.KeyDownEvent,
+            EventHandler<KeyEventArgs>(fun _ e ->
+                if e.Key = Key.Escape then
+                    interaction.Trigger Workspace.Dismiss
+                    e.Handled <- true
+                elif e.Key = Key.L && e.KeyModifiers = KeyModifiers.Control then
+                    this.GetVisualDescendants()
+                    |> Seq.tryPick (function :? TextBox as box when box.Name = "DownloadUrl" -> Some box | _ -> None)
+                    |> Option.iter (fun box -> box.Focus() |> ignore; box.SelectAll())
+                    e.Handled <- true),
+            RoutingStrategies.Tunnel)
 
         DragDrop.SetAllowDrop(this, true)
 
-        this.AddHandler(
-            DragDrop.DragOverEvent,
-            EventHandler<DragEventArgs>(fun _ e ->
-                e.DragEffects <- DragDropEffects.Copy
-                e.Handled <- true)
-        )
+        let setEffect (e: DragEventArgs) =
+            e.DragEffects <- if hovering then DragDropEffects.Copy else DragDropEffects.None
+            e.Handled <- true
+        this.AddHandler(DragDrop.DragEnterEvent, EventHandler<DragEventArgs>(fun _ e ->
+            showDropHint (dropSources e.DataTransfer |> List.isEmpty |> not)
+            setEffect e), RoutingStrategies.Bubble, true)
+        this.AddHandler(DragDrop.DragOverEvent, EventHandler<DragEventArgs>(fun _ e -> setEffect e), RoutingStrategies.Bubble, true)
+        this.AddHandler(DragDrop.DragLeaveEvent, EventHandler<DragEventArgs>(fun _ _ -> showDropHint false), RoutingStrategies.Bubble, true)
 
         this.AddHandler(
             DragDrop.DropEvent,
             EventHandler<DragEventArgs>(fun _ e ->
-                match DataTransferExtensions.TryGetFiles e.DataTransfer with
-                | null -> ()
-                | files ->
-                    for file in files do
-                        match file.TryGetLocalPath() with
-                        | null -> ()
-                        | path when path.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase) ->
-                            tryAdd path
-                        | _ -> ()
-
-                match DataTransferExtensions.TryGetText e.DataTransfer with
-                | null -> ()
-                | text when String.IsNullOrWhiteSpace text -> ()
-                | text ->
-                    for url in Links.sources text do
-                        tryAdd url
-
-                e.Handled <- true)
+                showDropHint false
+                dropSources e.DataTransfer |> List.iter tryAdd
+                e.Handled <- true), RoutingStrategies.Bubble, true
         )
 
-        let services: Main.Services =
+        let services: Workspace.Services =
             { Manager = manager
               PickFolder = pickFolder
               PickTorrents = pickTorrents
@@ -124,11 +153,24 @@ type MainWindow(manager: DownloadManager, saveSettings: EngineSettings -> unit) 
               OpenPath = Shell.openPath
               RevealPath = Shell.reveal
               CopyText = copyText
+              OpenTools = fun () ->
+                  match tools with
+                  | Some window -> window.Activate()
+                  | None ->
+                      let window = DownloadToolsWindow manager
+                      tools <- Some window
+                      window.Closed.Add(fun _ ->
+                          tools <- None
+                          interaction.Trigger Workspace.ToolsClosed)
+                      window.Show this
+              ClipboardChanged = clipboard.Changed
+              SetClipboardEnabled = clipboard.SetEnabled
               SaveSettings = saveSettings }
 
-        Program.mkProgram (Main.init services) (Main.update services) Main.view
+        Program.mkProgram (Workspace.init services) (Workspace.update services) Main.view
         |> Program.withHost this
-        |> Program.withSubscription (Main.subscribe manager)
+        |> Program.withSubscription (fun model ->
+            (["window"], fun dispatch -> interaction.Publish.Subscribe dispatch) :: Workspace.subscribe services model)
         |> Program.run
 
 type App() =
@@ -145,13 +187,13 @@ type App() =
     do
         IO.Directory.CreateDirectory settings.SaveDirectory |> ignore
         manager.Register(Http, HttpDownload.start)
+        manager.Register(Ftp, Ray.Ftp.FtpDownload.start)
         manager.Register(Hls, HlsDownload.start)
         manager.Register(Torrent, TorrentDownload.start torrentEngine)
         manager.LoadPersisted()
 
     override this.Initialize() =
-        this.Styles.Add(FluentTheme())
-        this.RequestedThemeVariant <- Styling.ThemeVariant.Dark
+        Theme.install this
 
     override this.OnFrameworkInitializationCompleted() =
         match this.ApplicationLifetime with

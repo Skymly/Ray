@@ -42,5 +42,6 @@ module Format =
     let protocol =
         function
         | Http -> "HTTP"
+        | Ftp -> "FTP"
         | Hls -> "HLS"
         | Torrent -> "BT"

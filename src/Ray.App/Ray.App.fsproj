@@ -15,6 +15,13 @@
   <ItemGroup>
     <ProjectReference Include="..\Ray.Browser\Ray.Browser.fsproj" />
     <Compile Include="Shell.fs" />
+    <Compile Include="Theme.fs" />
+    <Compile Include="UiComponents.fs" />
+    <Compile Include="DownloadTools.fs" />
+    <Compile Include="ClipboardWatcher.fs" />
+    <Compile Include="Workspace.fs" />
+    <Compile Include="Panels.fs" />
+    <Compile Include="TaskCard.fs" />
     <Compile Include="Main.fs" />
     <Compile Include="BrowserInbox.fs" />
     <Compile Include="App.fs" />
@@ -24,6 +31,7 @@
     <ProjectReference Include="..\Ray.Core\Ray.Core.fsproj" />
     <ProjectReference Include="..\Ray.Engine\Ray.Engine.fsproj" />
     <ProjectReference Include="..\Ray.Http\Ray.Http.fsproj" />
+    <ProjectReference Include="..\Ray.Ftp\Ray.Ftp.fsproj" />
     <ProjectReference Include="..\Ray.Hls\Ray.Hls.fsproj" />
     <ProjectReference Include="..\Ray.Torrent\Ray.Torrent.fsproj" />
   </ItemGroup>

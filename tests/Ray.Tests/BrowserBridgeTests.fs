@@ -26,6 +26,30 @@ let private submission =
       Authorization = "Bearer private-test-token" }
 
 [<Fact>]
+let ``desktop browser inbox applies classification to suggested filename`` () = task {
+    let tmp = Path.Combine(Path.GetTempPath(), "ray-tests", Guid.NewGuid().ToString("N"))
+    let target = Path.Combine(tmp, "documents")
+    use http = new HttpClient()
+    use store = new TaskStore(Path.Combine(tmp, "ray.db"))
+    use manager = new DownloadManager({ EngineSettings.defaults with SaveDirectory = tmp }, store, http)
+    manager.SaveCategories [ { Name = "文档"; Extensions = ".pdf"; Directory = target } ]
+    manager.Register(Http, fun ctx -> Task.Delay(Timeout.InfiniteTimeSpan, ctx.Ct))
+    Bridge.configure tmp [| "abcdefghijklmnopabcdefghijklmnop" |]
+    let _, key = Bridge.readConfiguration tmp |> Option.get
+    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+    let server = Ray.App.BrowserInbox.start tmp manager http timeout.Token
+    try
+        let! result = Bridge.send (Bridge.pipeName tmp) key origin { submission with FileName = "browser.pdf" } timeout.Token
+        Assert.True(result.Ok, result.Error)
+        let task = Assert.Single(manager.Snapshot())
+        Assert.Equal(target, Path.GetDirectoryName task.SavePath)
+        Assert.Equal(Some "文档", manager.CategoryOf task.Id)
+    finally
+        timeout.Cancel()
+        server.GetAwaiter().GetResult()
+}
+
+[<Fact>]
 let ``pipe rejects a bad key origin and protocol version before dispatch`` () =
     task {
         let pipeName = "Ray.Tests." + Guid.NewGuid().ToString("N")

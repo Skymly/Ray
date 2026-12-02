@@ -18,6 +18,7 @@ type SessionContext =
     { Info: TaskInfo
       RequestContext: RequestContext
       FileNameOverride: string option
+      ResolveDestination: string -> string
       Settings: EngineSettings
       Store: TaskStore
       Http: HttpClient

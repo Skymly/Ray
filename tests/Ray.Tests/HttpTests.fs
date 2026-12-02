@@ -3,6 +3,7 @@ module Ray.Tests.HttpTests
 open System
 open System.Collections.Concurrent
 open System.IO
+open System.IO.Compression
 open System.Net
 open System.Net.Sockets
 open System.Security.Cryptography
@@ -25,7 +26,7 @@ type private Response =
       Headers: string list
       Body: byte[] }
 
-type private LoopbackServer(respond: Request -> Response) =
+type private LoopbackServer(respond: Request -> Response, ?writeBody: NetworkStream -> Request -> byte[] -> unit) =
     let listener = new TcpListener(IPAddress.Loopback, 0)
     let cts = new CancellationTokenSource()
     let requests = ConcurrentQueue<Request>()
@@ -69,7 +70,9 @@ type private LoopbackServer(respond: Request -> Response) =
                 |> Encoding.ASCII.GetBytes
 
             stream.Write(head, 0, head.Length)
-            stream.Write(response.Body, 0, response.Body.Length)
+            match writeBody with
+            | Some write -> write stream request response.Body
+            | None -> stream.Write(response.Body, 0, response.Body.Length)
             stream.Flush()
         | [] -> ()
 
@@ -108,7 +111,8 @@ let private ok body = reply "200 OK" [] body
 let private notFound = reply "404 Not Found" [] [||]
 
 let private rangeResponse (payload: byte[]) (request: Request) =
-    let headers = [ "Accept-Ranges: bytes"; "Content-Disposition: attachment; filename=\"blob.bin\"" ]
+    let tag = Convert.ToHexString(SHA256.HashData payload)
+    let headers = [ $"ETag: \"{tag}\""; "Accept-Ranges: bytes"; "Content-Disposition: attachment; filename=\"blob.bin\"" ]
 
     match request.Headers.TryFind "range" with
     | Some range ->
@@ -118,7 +122,7 @@ let private rangeResponse (payload: byte[]) (request: Request) =
         reply "206 Partial Content" ($"Content-Range: bytes {first}-{last}/{payload.Length}" :: headers) payload[first..last]
     | None -> reply "200 OK" headers payload
 
-let private download url protocol fileName context =
+let private downloadResult url protocol fileName context expectedHash =
     let tmp = Path.Combine(Path.GetTempPath(), "ray-tests", Guid.NewGuid().ToString("N"))
     let db = Path.Combine(tmp, "ray.db")
     let destDir = Path.Combine(tmp, "downloads")
@@ -135,24 +139,163 @@ let private download url protocol fileName context =
         use manager = new DownloadManager(settings, store, http)
         manager.Register(Http, HttpDownload.start)
         manager.Register(Hls, HlsDownload.start)
-        let info = manager.Add(url, destDir, protocol = protocol, requestContext = context, ?fileName = fileName)
+        let info = manager.Add(url, destDir, protocol = protocol, requestContext = context, ?fileName = fileName, ?expectedSha256 = expectedHash)
         let stopwatch = Diagnostics.Stopwatch.StartNew()
 
         let rec wait () =
             match manager.Snapshot() |> List.find (fun info' -> info'.Id = info.Id) with
             | info' when info'.State = Completed -> info'
-            | info' when info'.State = Failed -> failwith (defaultArg info'.Error "下载失败")
+            | info' when info'.State = Failed -> info'
             | _ when stopwatch.Elapsed >= TimeSpan.FromSeconds 10.0 -> failwith "下载超时"
             | _ ->
                 Thread.Sleep 10
                 wait ()
 
         let doneInfo = wait ()
-        doneInfo.FileName, File.ReadAllBytes doneInfo.SavePath
+        doneInfo, (if File.Exists doneInfo.SavePath then File.ReadAllBytes doneInfo.SavePath else [||])
     finally
         use connection = new SqliteConnection($"Data Source={db}")
         SqliteConnection.ClearPool connection
         if Directory.Exists tmp then Directory.Delete(tmp, true)
+
+let private download url protocol fileName context =
+    let info, bytes = downloadResult url protocol fileName context None
+    Assert.True(info.State = Completed, defaultArg info.Error "下载失败")
+    info.FileName, bytes
+
+[<Fact>]
+let ``idle connection takes an unwritten range from slow connection`` () =
+    let payload = Array.init 128_000 (fun index -> byte (index % 251))
+    use splitRequested = new ManualResetEventSlim(false)
+    use slowStarted = new ManualResetEventSlim(false)
+    let mutable splitObserved = false
+    use server =
+        new LoopbackServer(
+            (fun request ->
+                match request.Headers.TryFind "range" with
+                | Some value when value <> "bytes=0-0" && value <> "bytes=0-63999" && value <> "bytes=64000-127999" ->
+                    splitRequested.Set()
+                | _ -> ()
+                rangeResponse payload request),
+            writeBody = (fun stream request body ->
+                if request.Headers.TryFind "range" = Some "bytes=0-63999" then
+                    stream.Write(body, 0, 1024)
+                    slowStarted.Set()
+                    splitObserved <- splitRequested.Wait(TimeSpan.FromSeconds 2.)
+                    try stream.Write(body, 1024, body.Length - 1024) with :? IOException -> ()
+                else
+                    if request.Headers.TryFind "range" = Some "bytes=64000-127999" then
+                        slowStarted.Wait(TimeSpan.FromSeconds 2.) |> ignore
+                    stream.Write(body, 0, body.Length)))
+    let info, actual = downloadResult (server.Start() + "/slow.bin") Http None RequestContext.empty None
+    Assert.Equal(Completed, info.State)
+    Assert.Equal<byte>(payload, actual)
+    Assert.Equal(int64 payload.Length, info.Progress.Downloaded)
+    Assert.True(splitObserved, "idle worker did not request any portion of the slow range before it finished")
+
+[<Fact>]
+let ``split ranges survive pause and process restart without gaps or double counting`` () =
+    let tmp = Path.Combine(Path.GetTempPath(), "ray-tests", Guid.NewGuid().ToString("N"))
+    let db = Path.Combine(tmp, "ray.db")
+    let payload = Array.init 128_000 (fun index -> byte (index % 251))
+    use split = new ManualResetEventSlim(false)
+    use release = new ManualResetEventSlim(false)
+    let mutable resumed = 0
+    use server =
+        new LoopbackServer(
+            (fun request ->
+                match request.Headers.TryFind "range" with
+                | Some value when value <> "bytes=0-0" && value <> "bytes=0-63999" && value <> "bytes=64000-127999" ->
+                    split.Set()
+                | _ -> ()
+                rangeResponse payload request),
+            writeBody = (fun stream request body ->
+                try
+                    if Volatile.Read(&resumed) = 0 && request.Headers.TryFind "range" <> Some "bytes=0-0" then
+                        stream.Write(body, 0, min 1024 body.Length)
+                        release.Wait(TimeSpan.FromSeconds 10.) |> ignore
+                        if body.Length > 1024 then stream.Write(body, 1024, body.Length - 1024)
+                    else stream.Write(body, 0, body.Length)
+                with :? IOException -> ()))
+    let url = server.Start() + "/restart.bin"
+    let settings = { EngineSettings.defaults with SaveDirectory = tmp; ChunkSizeBytes = 64_000; ConnectionsPerTask = 4 }
+    try
+        let id =
+            use http = RequestTransport.CreateClient()
+            use store = new TaskStore(db)
+            use manager = new DownloadManager(settings, store, http)
+            manager.Register(Http, HttpDownload.start)
+            let added = manager.Add(url, tmp)
+            Assert.True(split.Wait(TimeSpan.FromSeconds 5.), "a split request must be in flight before pause")
+            manager.Pause added.Id
+            Assert.True(SpinWait.SpinUntil((fun () -> (Assert.Single(manager.Snapshot())).State = Paused), 5000))
+            Volatile.Write(&resumed, 1)
+            release.Set()
+            added.Id
+        use http = RequestTransport.CreateClient()
+        use store = new TaskStore(db)
+        use manager = new DownloadManager(settings, store, http)
+        manager.Register(Http, HttpDownload.start)
+        manager.LoadPersisted()
+        manager.Resume id
+        let current () = Assert.Single(manager.Snapshot())
+        Assert.True(SpinWait.SpinUntil((fun () -> (current ()).State = Completed), 5000))
+        Assert.Equal(128_000L, (current ()).Progress.Downloaded)
+        Assert.Equal<byte>(payload, File.ReadAllBytes (current ()).SavePath)
+    finally
+        release.Set()
+        use connection = new SqliteConnection($"Data Source={db}")
+        SqliteConnection.ClearPool connection
+        if Directory.Exists tmp then Directory.Delete(tmp, true)
+
+[<Theory>]
+[<InlineData(true)>]
+[<InlineData(false)>]
+let ``expected sha256 determines completion and exposes a mismatch`` valid =
+    let payload = Encoding.UTF8.GetBytes "Ray integrity fixture"
+    let expected =
+        if valid then Convert.ToHexString(SHA256.HashData payload)
+        else String.replicate 64 "0"
+    use server = new LoopbackServer(rangeResponse payload)
+    let info, bytes = downloadResult (server.Start() + "/hash.bin") Http None RequestContext.empty (Some expected)
+    Assert.Equal<byte>(payload, bytes)
+    if valid then Assert.Equal(Completed, info.State)
+    else
+        Assert.Equal(Failed, info.State)
+        Assert.Contains("SHA-256 校验失败", info.Error.Value)
+
+[<Theory>]
+[<InlineData(200)>]
+[<InlineData(416)>]
+let ``changed source during ranged transfer restarts safely`` status =
+    let a = Array.create 128_000 0x41uy
+    let b = Array.create 128_000 0x42uy
+    let mutable changed = 0
+    use server =
+        new LoopbackServer(fun request ->
+            if request.Headers.TryFind "range" = Some "bytes=0-0" && Volatile.Read(&changed) = 0 then
+                rangeResponse a request
+            elif Interlocked.Exchange(&changed, 1) = 0 then
+                if status = 200 then ok b
+                else reply "416 Range Not Satisfiable" [ "Content-Range: bytes */128000" ] [||]
+            else rangeResponse b request)
+    let _, actual = download (server.Start() + "/changing.bin") Http None RequestContext.empty
+    Assert.Equal<byte>(b, actual)
+
+[<Fact>]
+let ``incorrect content range cannot complete`` () =
+    let payload = Array.create 128_000 0x41uy
+    use server =
+        new LoopbackServer(fun request ->
+            let response = rangeResponse payload request
+            if request.Headers.TryFind "range" = Some "bytes=0-0" then response
+            else
+                { response with
+                    Headers = "Content-Range: bytes 1-64000/128000" ::
+                              (response.Headers |> List.filter (fun h -> not (h.StartsWith "Content-Range:"))) })
+    let info, _ = downloadResult (server.Start() + "/invalid.bin") Http None RequestContext.empty None
+    Assert.Equal(Failed, info.State)
+    Assert.Contains("Content-Range", info.Error.Value)
 
 let private browserContext origin =
     { RequestContext.empty with
@@ -160,6 +303,239 @@ let private browserContext origin =
         Referer = origin + "/watch?token=ray-test"
         UserAgent = "RayBrowserTest/1.0"
         Authorization = "Bearer ray-test" }
+
+[<Fact>]
+let ``zip preview reads directory ranges and local file with clear corruption result`` () = task {
+    let tmp = Path.Combine(Path.GetTempPath(), "ray-tests", Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory tmp |> ignore
+    let path = Path.Combine(tmp, "sample.zip")
+    try
+        do
+            use archive = ZipFile.Open(path, ZipArchiveMode.Create)
+            let large = archive.CreateEntry("folder/data.bin", CompressionLevel.NoCompression)
+            use stream = large.Open()
+            let bytes = Array.init 300_000 (fun index -> byte (index % 251))
+            stream.Write(bytes, 0, bytes.Length)
+        let commented = File.ReadAllBytes path
+        commented[commented.Length - 2] <- 255uy
+        commented[commented.Length - 1] <- 255uy
+        File.WriteAllBytes(path, Array.append commented (Array.create 65535 0x61uy))
+        let payload = File.ReadAllBytes path
+        use site = new LoopbackServer(rangeResponse payload)
+        use http = RequestTransport.CreateClient()
+        let! remote = ZipPreview.remote http (site.Start() + "/sample.zip") RequestContext.empty CancellationToken.None
+        let! local = ZipPreview.local path CancellationToken.None
+        Assert.Equal(local, remote)
+        match remote with
+        | Ok entries ->
+            let entry = Assert.Single entries
+            Assert.Equal("folder/data.bin", entry.Path)
+            Assert.Equal(300_000L, entry.Size)
+        | Error message -> failwith message
+        let bytesRequested =
+            site.Requests |> Array.sumBy (fun request ->
+                let range = request.Headers["range"].Substring(6).Split('-')
+                Int64.Parse(range[1]) - Int64.Parse(range[0]) + 1L)
+        Assert.True(bytesRequested < 70_000L, "preview must not download the archive body")
+        File.WriteAllText(path, "not a ZIP")
+        let! invalid = ZipPreview.local path CancellationToken.None
+        match invalid with Error message -> Assert.Contains("ZIP", message) | Ok _ -> failwith "corrupt ZIP was accepted"
+        use noRanges = new LoopbackServer(fun _ -> ok payload)
+        let! unsupported = ZipPreview.remote http (noRanges.Start() + "/sample.zip") RequestContext.empty CancellationToken.None
+        match unsupported with Error message -> Assert.Contains("Range", message) | Ok _ -> failwith "server without ranges was accepted"
+    finally
+        Directory.Delete(tmp, true)
+}
+
+[<Fact>]
+let ``crawler bounds loops filters files and rewrites offline relative resources`` () = task {
+    let tmp = Path.Combine(Path.GetTempPath(), "ray-tests", Guid.NewGuid().ToString("N"))
+    use outside = new LoopbackServer(fun _ -> ok [||])
+    let foreign = outside.Start()
+    let html text = reply "200 OK" [ "Content-Type: text/html; charset=utf-8" ] (Encoding.UTF8.GetBytes(text: string))
+    use site =
+        new LoopbackServer(fun request ->
+            match request.Target with
+            | "/index" -> html $"""<html><head><link rel="stylesheet" href="style.css"></head><body>
+                <a href="child/page">child</a><a href="file.pdf">file</a><a href="./file.pdf#duplicate">again</a>
+                <a href="{foreign}/outside">outside</a><img src="asset.png"></body></html>"""
+            | "/child/page" -> html """<a href="../index">loop</a><a href="../file.pdf">duplicate</a>"""
+            | "/style.css" -> reply "200 OK" [ "Content-Type: text/css" ] (Encoding.UTF8.GetBytes "body { background: url(asset.png) }")
+            | "/asset.png" -> reply "200 OK" [ "Content-Type: image/png" ] [| 1uy; 2uy; 3uy |]
+            | "/file.pdf" -> reply "200 OK" [ "Content-Type: application/pdf" ] [| 4uy; 5uy |]
+            | _ -> notFound)
+    let root = site.Start()
+    use http = RequestTransport.CreateClient()
+    let options =
+        { StartUrl = root + "/index"; MaxDepth = 2; MaxItems = 20; SameSite = true
+          Extensions = ".pdf"; OfflineDirectory = Some tmp }
+    try
+        let! found = SiteCrawler.crawl http options CancellationToken.None
+        Assert.Equal(3, found.Items.Length)
+        Assert.Equal(2, found.Items |> List.filter _.IsPage |> List.length)
+        Assert.Empty outside.Requests
+        Assert.Equal(1, site.Requests |> Array.filter (fun request -> request.Target = "/file.pdf") |> Array.length)
+        let index = File.ReadAllText found.OfflineIndex.Value
+        Assert.DoesNotContain("src=\"asset.png\"", index)
+        Assert.Equal(5, Directory.GetFiles(tmp).Length)
+        let image = Assert.Single(Directory.GetFiles(tmp, "*.png"))
+        Assert.Equal<byte>([| 1uy; 2uy; 3uy |], File.ReadAllBytes image)
+        let! bounded = SiteCrawler.crawl http { options with MaxItems = 2; OfflineDirectory = None } CancellationToken.None
+        Assert.True bounded.LimitReached
+        Assert.True(bounded.Items.Length <= 2)
+        let! shallow = SiteCrawler.crawl http { options with MaxDepth = 0; OfflineDirectory = None } CancellationToken.None
+        Assert.Single(shallow.Items) |> ignore
+    finally
+        if Directory.Exists tmp then Directory.Delete(tmp, true)
+}
+
+[<Fact>]
+let ``crawler cancellation stops an outstanding page response`` () = task {
+    use sending = new ManualResetEventSlim(false)
+    use release = new ManualResetEventSlim(false)
+    use site =
+        new LoopbackServer(
+            (fun _ -> reply "200 OK" [ "Content-Type: text/html" ] (Encoding.UTF8.GetBytes "<html>slow</html>")),
+            writeBody = (fun _ _ _ -> sending.Set(); release.Wait(TimeSpan.FromSeconds 5.) |> ignore))
+    use http = RequestTransport.CreateClient()
+    use cts = new CancellationTokenSource()
+    let work =
+        SiteCrawler.crawl http
+            { StartUrl = site.Start(); MaxDepth = 1; MaxItems = 10; SameSite = true; Extensions = ""; OfflineDirectory = None } cts.Token
+    try
+        Assert.True(sending.Wait(TimeSpan.FromSeconds 5.))
+        cts.Cancel()
+        let! _ = Assert.ThrowsAnyAsync<OperationCanceledException>(fun () -> work :> Task)
+        ()
+    finally release.Set()
+}
+
+[<Fact>]
+let ``server names use categories and collision reservation while explicit paths survive restart`` () =
+    let tmp = Path.Combine(Path.GetTempPath(), "ray-tests", Guid.NewGuid().ToString("N"))
+    let db = Path.Combine(tmp, "ray.db")
+    let automatic = Path.Combine(tmp, "classified")
+    let once = Path.Combine(tmp, "explicit")
+    let settings = { EngineSettings.defaults with SaveDirectory = Path.Combine(tmp, "default") }
+    let payload = Array.create 1024 0x52uy
+    use server = new LoopbackServer(rangeResponse payload)
+    let origin = server.Start()
+    try
+        let explicitId =
+            use http = RequestTransport.CreateClient()
+            use store = new TaskStore(db)
+            use manager = new DownloadManager(settings, store, http)
+            manager.SaveCategories [ { Name = "二进制"; Extensions = ".bin"; Directory = automatic } ]
+            manager.Add(origin + "/first", "", addOnly = true) |> ignore
+            manager.Add(origin + "/second", "", addOnly = true) |> ignore
+            (manager.Add(origin + "/third", once, fileName = "chosen.bin", addOnly = true)).Id
+        use http = RequestTransport.CreateClient()
+        use store = new TaskStore(db)
+        use manager = new DownloadManager(settings, store, http)
+        manager.Register(Http, HttpDownload.start)
+        manager.LoadPersisted()
+        for info in manager.Snapshot() do manager.Resume info.Id
+        Assert.True(SpinWait.SpinUntil((fun () -> manager.Snapshot() |> List.forall (fun info -> info.State = Completed)), 5000))
+        let tasks = manager.Snapshot()
+        Assert.Equal(3, tasks |> List.map (fun info -> info.SavePath) |> List.distinct |> List.length)
+        for info in tasks do
+            if info.Id = explicitId then
+                Assert.Equal(Path.Combine(once, "chosen.bin"), info.SavePath)
+            else
+                Assert.Equal(automatic, Path.GetDirectoryName info.SavePath)
+                Assert.Equal(Some "二进制", manager.CategoryOf info.Id)
+            Assert.Equal<byte>(payload, File.ReadAllBytes info.SavePath)
+    finally
+        use connection = new SqliteConnection($"Data Source={db}")
+        SqliteConnection.ClearPool connection
+        if Directory.Exists tmp then Directory.Delete(tmp, true)
+
+[<Theory>]
+[<InlineData("changed")>]
+[<InlineData("unchanged")>]
+[<InlineData("missing")>]
+[<InlineData("truncated")>]
+[<InlineData("legacy")>]
+[<InlineData("last-modified")>]
+let ``resume after same length source changes never completes a mixed file`` (scenario: string) =
+    let tmp = Path.Combine(Path.GetTempPath(), "ray-tests", Guid.NewGuid().ToString("N"))
+    let db = Path.Combine(tmp, "ray.db")
+    let first = Array.create 128_000 0x41uy
+    let second = Array.create 128_000 0x42uy
+    let mutable version = 0
+    use blocked = new ManualResetEventSlim(false)
+    use release = new ManualResetEventSlim(false)
+    use server =
+        new LoopbackServer(fun request ->
+            let current = Volatile.Read(&version)
+            if current = 0 && request.Headers.TryFind "range" = Some "bytes=64000-127999" then
+                blocked.Set()
+                release.Wait(TimeSpan.FromSeconds 10.) |> ignore
+            let payload, etag = if current = 0 then first, "\"A\"" else second, "\"B\""
+            let expectedValidator =
+                if scenario = "last-modified" then
+                    if current = 0 then "Tue, 01 Dec 2026 12:00:00 GMT" else "Wed, 02 Dec 2026 11:00:00 GMT"
+                else etag
+            let response =
+                match request.Headers.TryFind "if-range" with
+                | Some value when value <> expectedValidator -> ok payload
+                | _ -> rangeResponse payload request
+            let validator =
+                if scenario = "last-modified" then
+                    [ "Date: Wed, 02 Dec 2026 12:00:00 GMT"
+                      (if current = 0 then "Last-Modified: Tue, 01 Dec 2026 12:00:00 GMT"
+                       else "Last-Modified: Wed, 02 Dec 2026 11:00:00 GMT") ]
+                else [ $"ETag: {etag}" ]
+            { response with Headers = validator @ (response.Headers |> List.filter (fun h -> not (h.StartsWith "ETag:"))) })
+    let origin = server.Start()
+    let settings =
+        { EngineSettings.defaults with
+            SaveDirectory = tmp
+            ConnectionsPerTask = 1
+            ChunkSizeBytes = 64_000
+            MaxRetries = 0 }
+    try
+        let id, savedPath =
+            use http = RequestTransport.CreateClient()
+            use store = new TaskStore(db)
+            use manager = new DownloadManager(settings, store, http)
+            manager.Register(Http, HttpDownload.start)
+            let added = manager.Add(origin + "/version.bin", tmp)
+            Assert.True(blocked.Wait(TimeSpan.FromSeconds 5.), "first block must be committed before pausing")
+            manager.Pause added.Id
+            Assert.True(SpinWait.SpinUntil((fun () ->
+                manager.Snapshot() |> List.exists (fun info -> info.Id = added.Id && info.State = Paused)), 5000))
+            release.Set()
+            if scenario = "legacy" then store.SaveHttpSource(added.Id, None)
+            added.Id, (manager.Snapshot() |> List.find (fun info -> info.Id = added.Id)).SavePath
+        if scenario = "changed" || scenario = "last-modified" then Volatile.Write(&version, 1)
+        if scenario = "missing" then File.Delete savedPath
+        if scenario = "truncated" then
+            use file = File.OpenWrite savedPath
+            file.SetLength 1234L
+        use resumedHttp = RequestTransport.CreateClient()
+        use resumedStore = new TaskStore(db)
+        use resumedManager = new DownloadManager(settings, resumedStore, resumedHttp)
+        resumedManager.Register(Http, HttpDownload.start)
+        resumedManager.LoadPersisted()
+        resumedManager.Resume id
+        let current () = resumedManager.Snapshot() |> List.find (fun info -> info.Id = id)
+        Assert.True(SpinWait.SpinUntil((fun () -> List.contains (current ()).State [ Completed; Failed ]), 5000))
+        let completed = current ()
+        Assert.True(completed.State = Completed, defaultArg completed.Error "not completed")
+        let actual = File.ReadAllBytes completed.SavePath
+        Assert.True(actual = first || actual = second,
+                    $"Completed file mixes source versions: first={actual[0]}, second={actual[64000]}")
+        Assert.Equal(128_000L, completed.Progress.Downloaded)
+        if scenario = "changed" || scenario = "last-modified" then Assert.Equal<byte>(second, actual)
+        else Assert.Equal<byte>(first, actual)
+        if scenario = "unchanged" then
+            Assert.Equal(1, server.Requests |> Array.filter (fun request -> request.Headers.TryFind "range" = Some "bytes=0-63999") |> Array.length)
+    finally
+        release.Set()
+        use connection = new SqliteConnection($"Data Source={db}")
+        SqliteConnection.ClearPool connection
+        if Directory.Exists tmp then Directory.Delete(tmp, true)
 
 let private checkSensitiveHeaders context (request: Request) =
     Assert.Equal(Some context.Cookie, request.Headers.TryFind "cookie")
@@ -200,7 +576,7 @@ let ``same origin redirects preserve browser headers in probe and every range`` 
 
     Assert.Equal("browser-name.bin", file)
     Assert.Equal<byte>(payload, bytes)
-    Assert.Equal(5, server.Requests.Length)
+    Assert.True(server.Requests.Length >= 5, "probe, redirect and initial ranges must be observed")
     for request in server.Requests do
         checkSensitiveHeaders context request
         Assert.Equal(Some context.UserAgent, request.Headers.TryFind "user-agent")
@@ -221,7 +597,7 @@ let ``cross origin redirect strips secrets through return hop and download range
 
     Assert.Equal<byte>(payload, bytes)
     Assert.Single(foreign.Requests) |> checkNoSensitiveHeaders
-    Assert.Equal(4, server.Requests.Length)
+    Assert.True(server.Requests.Length >= 4, "probe, redirect and initial ranges must be observed")
     checkSensitiveHeaders context server.Requests[0]
     server.Requests |> Array.skip 1 |> Array.iter checkNoSensitiveHeaders
 

@@ -3,6 +3,8 @@
     <Compile Include="BandwidthLimiter.fs" />
     <Compile Include="DiskWriter.fs" />
     <Compile Include="Store.fs" />
+    <Compile Include="TrafficQuota.fs" />
+    <Compile Include="FileScanner.fs" />
     <Compile Include="QueueStore.fs" />
     <Compile Include="SettingsStore.fs" />
     <Compile Include="Session.fs" />

@@ -47,6 +47,8 @@ type DiskWriter(path: string, total: int64 option) =
 
     member _.SetLength(length: int64) = RandomAccess.SetLength(handle, length)
 
+    member _.Flush() = RandomAccess.FlushToDisk handle
+
     member _.Dispose() = handle.Dispose()
 
     interface IDisposable with

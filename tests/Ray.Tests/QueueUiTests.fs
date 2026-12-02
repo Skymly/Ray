@@ -28,6 +28,17 @@ let private controls<'Control when 'Control :> Visual> (window: Window) =
     |> Seq.choose (function :? 'Control as control -> Some control | _ -> None)
 
 [<Fact>]
+let ``clipboard links deduplicate notifications and suppress Ray copies`` () =
+    let history = ClipboardHistory()
+    let links = "https://example.test/a.zip\r\nftp://example.test/b.bin\r\nhttps://example.test/a.zip"
+    Assert.Equal(Some "https://example.test/a.zip\nftp://example.test/b.bin", history.Observe links)
+    Assert.Equal(None, history.Observe links)
+    history.Suppress "https://example.test/copied.zip"
+    Assert.Equal(None, history.Observe "https://example.test/copied.zip")
+    Assert.Equal(None, history.Observe "ordinary clipboard text")
+    Assert.Equal(Some "https://example.test/new.zip", history.Observe "https://example.test/new.zip")
+
+[<Fact>]
 let ``queue controls save all plan fields and trigger recurring downloads`` () =
     let directory = Path.Combine(Path.GetTempPath(), "ray-tests", Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory directory |> ignore
@@ -64,7 +75,7 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
 
         try
             dispatch ()
-            let selector = controls<ComboBox> window |> Seq.exactlyOne
+            let selector = controls<ComboBox> window |> Seq.find (fun control -> control.Name = "QueueSelector")
             selector.SelectedIndex <- 2
             dispatch ()
             click "队列管理"
@@ -90,6 +101,31 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
             Assert.Equal("queue fixture", File.ReadAllText((current ()).SavePath))
             clock.Advance(TimeSpan.FromMinutes 1.)
             Assert.True(SpinWait.SpinUntil((fun () -> not (getQueue ()).IsRunning), 6000))
+
+            click "分类规则"
+            let documents = Path.Combine(directory, "documents")
+            let once = Path.Combine(directory, "only-once")
+            edit "分类规则" $"文档|.pdf|{documents}"
+            click "保存分类规则"
+            edit "粘贴 HTTP / m3u8 / magnet 链接，或拖入种子文件" "https://example.test/one.pdf\nhttps://example.test/two.pdf"
+            click "仅添加"
+            let names = controls<TextBox> window |> Seq.filter (fun input -> input.PlaceholderText = "文件名") |> Seq.toArray
+            Assert.Equal(2, names.Length)
+            names[0].Text <- "first.pdf"
+            dispatch ()
+            let directories = controls<TextBox> window |> Seq.filter (fun input -> input.PlaceholderText = "本次目录") |> Seq.toArray
+            directories[1].Text <- once
+            dispatch ()
+            click "确认批量添加"
+            let first = manager.Snapshot() |> List.find (fun task -> task.FileName = "first.pdf")
+            let second = manager.Snapshot() |> List.find (fun task -> task.Url.EndsWith "two.pdf")
+            Assert.Equal(documents, Path.GetDirectoryName first.SavePath)
+            Assert.Equal(once, Path.GetDirectoryName second.SavePath)
+            Assert.Equal(queue.Id, manager.QueueOf first.Id)
+            Assert.Equal(directory, manager.Settings.SaveDirectory)
+            edit "留空：使用分类目录或全局默认目录" once
+            click "设为默认"
+            Assert.Equal(once, manager.Settings.SaveDirectory)
         finally
             window.Close()
     finally

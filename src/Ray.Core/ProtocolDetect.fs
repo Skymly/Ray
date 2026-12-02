@@ -6,7 +6,9 @@ module ProtocolDetect =
     let fromUrl (url: string) =
         let u = url.Trim()
 
-        if u.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) then
+        if u.StartsWith("ftp://", StringComparison.OrdinalIgnoreCase) then
+            Ftp
+        elif u.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) then
             Torrent
         elif u.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase) then
             Torrent
@@ -24,6 +26,8 @@ module Links =
         elif u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) then
             true
         elif u.StartsWith("https://", StringComparison.OrdinalIgnoreCase) then
+            true
+        elif u.StartsWith("ftp://", StringComparison.OrdinalIgnoreCase) then
             true
         elif u.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) then
             true
@@ -51,4 +55,3 @@ module Links =
         else
             let trimmed = if isNull text then "" else text.Trim()
             if trimmed = "" then [||] else [| trimmed |]
-

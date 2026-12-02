@@ -7,6 +7,9 @@ Windows 优先的高性能下载器。F# + Avalonia，引擎支持：
 - BitTorrent / Magnet
 - Chrome / Edge 下载接管、右键发送和网页视频发现
 - 持久化下载队列、定时启停和周期下载
+- 源版本校验、动态重分段、可选 SHA-256
+- 文件分类、逐任务/批量保存选项、FTP
+- 站点抓取与离线保存、剪贴板监测、流量配额、ZIP 预览和下载后扫描
 
 UI 使用 FuncUI + Elmish。
 
@@ -14,6 +17,7 @@ UI 使用 FuncUI + Elmish。
 src/Ray.Core      领域模型
 src/Ray.Engine    调度 / 磁盘 / SQLite / 限速 / 设置
 src/Ray.Http      Range 分块
+src/Ray.Ftp       被动 FTP / 安全续传
 src/Ray.Hls       m3u8（VOD）
 src/Ray.Torrent   MonoTorrent 适配
 src/Ray.App       主窗口
@@ -42,6 +46,7 @@ dotnet run --project src/Ray.App
 - 设置里可调同时下载数、每任务连接数、速度上限
 - Chrome / Edge 的安装、接管规则、视频清晰度和人工验收，见 [浏览器集成](docs/browser-and-queues.md#浏览器集成)
 - 「仅添加」、自定义队列、计划和任务代理，见 [队列与请求参数](docs/browser-and-queues.md#请求参数)
+- 新增十项功能的入口、验收覆盖和限制，见 [下载功能与本地验收](docs/download-features.md)
 
 任务状态存在 `%LOCALAPPDATA%\Ray\ray.db`，设置存在 `%LOCALAPPDATA%\Ray\settings.json`。默认下载目录是 `~/Downloads/Ray`。崩溃日志写在 `%LOCALAPPDATA%\Ray\crash.log`。
 

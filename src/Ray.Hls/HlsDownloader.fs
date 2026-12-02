@@ -134,7 +134,7 @@ module HlsDownload =
                     let fromUrl = FileNames.fromUrl (string mediaUri)
                     let extension = if media.MapUri.IsSome then ".mp4" else ".ts"
                     let fileName = Path.ChangeExtension(fromUrl, extension)
-                    Path.Combine(Path.GetDirectoryName ctx.Info.SavePath, fileName) |> FileNames.uniquePath
+                    ctx.ResolveDestination fileName
 
             ctx.Sink.SetFileName(Path.GetFileName dest)
             ctx.Sink.SetSavePath dest

@@ -5,12 +5,19 @@ open System.Buffers
 open System.Net
 open System.Net.Http
 open System.Threading
-open System.Threading.Channels
 open System.Threading.Tasks
 open Ray.Core
 open Ray.Engine
 
 module HttpDownload =
+    exception private SourceChanged
+
+    type private RangeLease =
+        { mutable Chunk: Chunks.Chunk
+          mutable Cursor: int64
+          mutable WritingUntil: int64
+          mutable Active: bool }
+
     let private bufferSize = 128 * 1024
 
     let fetchBytes (transport: RequestTransport) (allowSensitive: bool) (limiter: BandwidthLimiter) (sink: ISessionSink) (uri: Uri) (ct: CancellationToken) = task {
@@ -50,9 +57,9 @@ module HttpDownload =
         =
         task {
             let buffer = ArrayPool<byte>.Shared.Rent bufferSize
+            let mutable written = 0L
 
             try
-                let mutable written = 0L
                 let mutable looping = true
 
                 while looping do
@@ -87,74 +94,97 @@ module HttpDownload =
     let private downloadRange
         (transport: RequestTransport)
         (probe: ProbeResult)
-        (chunk: Chunks.Chunk)
+        (lease: RangeLease)
+        (sync: obj)
         (writer: DiskWriter)
         (limiter: BandwidthLimiter)
         (sink: ISessionSink)
         (ct: CancellationToken)
         =
         task {
-            let last = chunk.Offset + chunk.Length - 1L
-            let range = Headers.RangeHeaderValue(chunk.Offset, last)
-            let! result = transport.Get(probe.Uri, Some range, ct, allowSensitive = probe.CanSendSensitive)
+            let first, last =
+                lock sync (fun () -> lease.Cursor, lease.Chunk.Offset + lease.Chunk.Length - 1L)
+            let range = Headers.RangeHeaderValue(first, last)
+            let! result = transport.Get(probe.Uri, Some range, ct, allowSensitive = probe.CanSendSensitive, ?ifRange = probe.Validator)
             use resp = result.Response
+            if resp.StatusCode = HttpStatusCode.OK || int resp.StatusCode = 416 then
+                raise SourceChanged
             DownloadResponse.ensureSuccess resp
 
-            if resp.StatusCode <> HttpStatusCode.PartialContent then
-                if resp.StatusCode = HttpStatusCode.OK && chunk.Offset = 0L then
-                    ()
-                else
-                    raise (RequestFailure($"服务器未接受分段请求（HTTP {int resp.StatusCode}）", false))
+            let contentRange = resp.Content.Headers.ContentRange
+            if resp.StatusCode <> HttpStatusCode.PartialContent || isNull contentRange
+               || contentRange.Unit <> "bytes" || not contentRange.HasRange || not contentRange.HasLength
+               || contentRange.From.Value <> first || contentRange.To.Value <> last
+               || (resp.Content.Headers.ContentLength.HasValue && resp.Content.Headers.ContentLength.Value <> last - first + 1L) then
+                raise (RequestFailure("服务器返回的 Content-Range 与请求区间不符", false))
+            if Some contentRange.Length.Value <> probe.Total || HttpProbe.validator resp <> probe.Validator then
+                raise SourceChanged
+            if resp.Content.Headers.ContentEncoding.Count > 0 then
+                raise (RequestFailure("分段响应编码不一致", false))
 
             use! stream = resp.Content.ReadAsStreamAsync ct
-            let! _ = copyToWriter stream writer chunk.Offset (Some chunk.Length) limiter sink ct
-            return ()
+            let buffer = ArrayPool<byte>.Shared.Rent bufferSize
+            try
+                let mutable reading = true
+                while reading do
+                    let remaining = lock sync (fun () -> lease.Chunk.Offset + lease.Chunk.Length - lease.Cursor)
+                    if remaining = 0L then reading <- false
+                    else
+                        let! received = stream.ReadAsync(Memory(buffer, 0, int (min remaining (int64 buffer.Length))), ct)
+                        if received = 0 then
+                            raise (RequestFailure("分段数据不足", true))
+                        // Reserve the actual write while holding the same lock as splitting.
+                        // A split can never reclaim an in-flight disk write.
+                        let offset, count =
+                            lock sync (fun () ->
+                                let count = min (int64 received) (lease.Chunk.Offset + lease.Chunk.Length - lease.Cursor) |> int
+                                lease.WritingUntil <- lease.Cursor + int64 count
+                                lease.Cursor, count)
+                        if received > count then limiter.AccountBytes(int64 (received - count))
+                        if count > 0 then
+                            do! limiter.WaitAsync(count, ct)
+                            do! writer.WriteAsync(offset, ReadOnlyMemory(buffer, 0, count), ct)
+                            lock sync (fun () -> lease.Cursor <- offset + int64 count)
+                            sink.AddBytes(int64 count)
+            finally
+                ArrayPool<byte>.Shared.Return buffer
         }
 
     let private downloadSingle
         (transport: RequestTransport)
         (probe: ProbeResult)
-        (resumeFrom: int64)
         (writer: DiskWriter)
         (limiter: BandwidthLimiter)
         (sink: ISessionSink)
         (ct: CancellationToken)
         =
         task {
-            let range =
-                if resumeFrom > 0L then Some(Headers.RangeHeaderValue(resumeFrom, Nullable())) else None
-
-            let! result = transport.Get(probe.Uri, range, ct, allowSensitive = probe.CanSendSensitive)
+            let! result = transport.Get(probe.Uri, None, ct, allowSensitive = probe.CanSendSensitive)
             use resp = result.Response
             DownloadResponse.ensureSuccess resp
-
-            let offset =
-                if resumeFrom > 0L && resp.StatusCode <> HttpStatusCode.PartialContent then
-                    0L
-                else
-                    resumeFrom
+            if resp.StatusCode <> HttpStatusCode.OK || resp.Content.Headers.ContentEncoding.Count > 0 then
+                raise (RequestFailure("完整下载响应无效", false))
+            writer.SetLength 0L
+            sink.SetDownloaded 0L
 
             use! stream = resp.Content.ReadAsStreamAsync ct
-            let! _ = copyToWriter stream writer offset None limiter sink ct
+            let expected =
+                if resp.Content.Headers.ContentLength.HasValue then Some resp.Content.Headers.ContentLength.Value
+                else None
+            let! written = copyToWriter stream writer 0L expected limiter sink ct
+            writer.SetLength written
+            writer.Flush()
+            sink.SetTotal written
             return ()
         }
 
-    let start (ctx: SessionContext) : Task =
+    let private attempt (ctx: SessionContext) (fullDownload: bool) =
         task {
             use transport = RequestTransport.Create(ctx.Http, ctx.Info.Url, ctx.RequestContext)
             let! probe =
                 HttpProbe.retry ctx.Settings.MaxRetries (HttpProbe.probeWith transport) ctx.Ct
 
-            let destDir = IO.Path.GetDirectoryName ctx.Info.SavePath
-
-            let dest =
-                let candidate = IO.Path.Combine(destDir, probe.FileName)
-                let existingChunks = ctx.Store.LoadChunks ctx.Info.Id
-
-                if ctx.FileNameOverride.IsSome || IO.File.Exists ctx.Info.SavePath || not existingChunks.IsEmpty then
-                    ctx.Info.SavePath
-                else
-                    FileNames.uniquePath candidate
+            let dest = ctx.ResolveDestination probe.FileName
 
             ctx.Sink.SetFileName (IO.Path.GetFileName dest)
             ctx.Sink.SetSavePath dest
@@ -163,13 +193,32 @@ module HttpDownload =
             | Some n -> ctx.Sink.SetTotal n
             | None -> ()
 
-            match probe.Total, probe.AcceptRanges with
-            | Some 0L, _ -> return ()
+            match probe.Total, probe.AcceptRanges && probe.Validator.IsSome && not fullDownload with
             | Some total, true ->
                 let existing = ctx.Store.LoadChunks ctx.Info.Id
+                let source = Some(probe.Validator.Value, total)
+                let validLayout =
+                    let mutable next = 0L
+                    let valid =
+                        existing |> List.sortBy (fun c -> c.Offset) |> List.forall (fun c ->
+                            let valid = c.Offset = next && c.Length > 0L && c.Length <= total - next
+                            next <- next + c.Length
+                            valid)
+                    valid && next = total
+                let canResume =
+                    ctx.Store.LoadHttpSource ctx.Info.Id = source
+                    && IO.File.Exists dest && IO.FileInfo(dest).Length = total
+                    && validLayout
 
                 let chunks =
-                    if existing.IsEmpty then
+                    if not canResume then
+                        // Invalidate persisted completion before changing bytes or identity.
+                        ctx.Store.SaveChunks(ctx.Info.Id, [])
+                        use reset = new DiskWriter(dest, None)
+                        reset.SetLength 0L
+                        reset.SetLength total
+                        reset.Flush()
+                        ctx.Store.SaveHttpSource(ctx.Info.Id, source)
                         let created = Chunks.split total ctx.Settings.ChunkSizeBytes
                         ctx.Store.SaveChunks(ctx.Info.Id, created)
                         created
@@ -183,55 +232,84 @@ module HttpDownload =
                     |> List.choose (fun c -> if c.Completed then Some c.Length else None)
                     |> List.fold (+) 0L
 
-                if already > 0L then
-                    ctx.Sink.SetDownloaded already
+                ctx.Sink.SetDownloaded already
 
                 if pending.IsEmpty then
                     return ()
                 else
                     use writer = new DiskWriter(dest, Some total)
-                    let queue = Channel.CreateUnbounded<Chunks.Chunk>()
-
-                    for c in pending do
-                        do! queue.Writer.WriteAsync(c, ctx.Ct)
-
-                    queue.Writer.Complete()
-
-                    let workerCount =
-                        min ctx.Settings.ConnectionsPerTask pending.Length |> max 1
-
-                    ctx.Sink.SetConnections workerCount
-                    let mutable remaining = pending.Length
+                    use workersCts = CancellationTokenSource.CreateLinkedTokenSource ctx.Ct
+                    let ct = workersCts.Token
+                    let sync = obj ()
+                    let leases =
+                        ResizeArray(chunks |> List.map (fun chunk ->
+                            { Chunk = chunk; Cursor = chunk.Offset; WritingUntil = chunk.Offset; Active = false }))
+                    let mutable nextIndex = (chunks |> List.map (fun c -> c.Index) |> List.max) + 1
+                    let acquire () =
+                        lock sync (fun () ->
+                            match leases |> Seq.tryFind (fun lease -> not lease.Active && not lease.Chunk.Completed) with
+                            | Some lease ->
+                                lease.Active <- true
+                                Some lease
+                            | None ->
+                                let donor =
+                                    leases
+                                    |> Seq.filter (fun lease ->
+                                        lease.Active && not lease.Chunk.Completed && lease.Cursor > lease.Chunk.Offset
+                                        && lease.Chunk.Offset + lease.Chunk.Length - max lease.Cursor lease.WritingUntil >= 32_768L)
+                                    |> Seq.sortByDescending (fun lease ->
+                                        lease.Chunk.Offset + lease.Chunk.Length - max lease.Cursor lease.WritingUntil)
+                                    |> Seq.tryHead
+                                match donor with
+                                | None -> None
+                                | Some donor ->
+                                    let finish = donor.Chunk.Offset + donor.Chunk.Length
+                                    let safeStart = max donor.Cursor donor.WritingUntil
+                                    let boundary = safeStart + (finish - safeStart) / 2L
+                                    let tail =
+                                        { Chunk = { Index = nextIndex; Offset = boundary; Length = finish - boundary; Completed = false }
+                                          Cursor = boundary; WritingUntil = boundary; Active = true }
+                                    nextIndex <- nextIndex + 1
+                                    donor.Chunk <- { donor.Chunk with Length = boundary - donor.Chunk.Offset }
+                                    leases.Add tail
+                                    ctx.Store.SaveChunks(ctx.Info.Id, leases |> Seq.map (fun lease -> lease.Chunk) |> Seq.toList)
+                                    Some tail)
                     let mutable inflight = 0
 
                     let worker () = task {
                         let mutable looping = true
 
                         while looping do
-                            let! has = queue.Reader.WaitToReadAsync ctx.Ct
-
-                            if not has then
-                                looping <- false
-                            else
-                                match queue.Reader.TryRead() with
-                                | false, _ -> ()
-                                | true, chunk ->
+                            ct.ThrowIfCancellationRequested()
+                            match acquire () with
+                            | None ->
+                                if lock sync (fun () -> leases |> Seq.forall (fun lease -> lease.Chunk.Completed)) then
+                                    looping <- false
+                                else do! Task.Delay(20, ct)
+                            | Some lease ->
                                     Interlocked.Increment &inflight |> ignore
                                     ctx.Sink.SetConnections inflight
 
                                     try
-                                        do! ctx.Gate.WaitAsync ctx.Ct
+                                        do! ctx.Gate.WaitAsync ct
 
                                         try
-                                            do!
-                                                HttpProbe.retry
-                                                    ctx.Settings.MaxRetries
-                                                    (fun ct ->
-                                                        downloadRange transport probe chunk writer ctx.Limiter ctx.Sink ct)
-                                                    ctx.Ct
-
-                                            ctx.Store.SetChunkCompleted(ctx.Info.Id, chunk.Index)
-                                            Interlocked.Decrement &remaining |> ignore
+                                            let mutable retries = ctx.Settings.MaxRetries
+                                            let mutable finished = false
+                                            while not finished do
+                                                try
+                                                    do! downloadRange transport probe lease sync writer ctx.Limiter ctx.Sink ct
+                                                    finished <- true
+                                                with
+                                                | SourceChanged -> return raise SourceChanged
+                                                | ex when retries > 0 && HttpProbe.isTransient ex && not ct.IsCancellationRequested ->
+                                                    retries <- retries - 1
+                                                    do! Task.Delay(300, ct)
+                                            writer.Flush()
+                                            lock sync (fun () ->
+                                                lease.Chunk <- { lease.Chunk with Completed = true }
+                                                lease.Active <- false
+                                                ctx.Store.SetChunkCompleted(ctx.Info.Id, lease.Chunk.Index))
                                         finally
                                             ctx.Gate.Release() |> ignore
                                     finally
@@ -239,13 +317,40 @@ module HttpDownload =
                                         ctx.Sink.SetConnections(max 0 inflight)
                     }
 
-                    let workers = Array.init workerCount (fun _ -> worker () :> Task)
+                    let failureLock = obj ()
+                    let mutable failure = None
+                    let guardedWorker () = task {
+                        try do! worker ()
+                        with ex ->
+                            lock failureLock (fun () ->
+                                if failure.IsNone then failure <- Some ex)
+                            workersCts.Cancel()
+                    }
+                    let workers = Array.init ctx.Settings.ConnectionsPerTask (fun _ -> guardedWorker () :> Task)
                     do! Task.WhenAll workers
+                    if ctx.Ct.IsCancellationRequested then
+                        writer.Flush()
+                        let checkpoints =
+                            leases
+                            |> Seq.sortBy (fun lease -> lease.Chunk.Offset)
+                            |> Seq.collect (fun lease ->
+                                let written = lease.Cursor - lease.Chunk.Offset
+                                if lease.Chunk.Completed || written = 0L then [ lease.Chunk ]
+                                else
+                                    [ { lease.Chunk with Length = written; Completed = true }
+                                      if written < lease.Chunk.Length then
+                                          { lease.Chunk with Offset = lease.Cursor; Length = lease.Chunk.Length - written; Completed = false } ])
+                            |> Seq.mapi (fun index chunk -> { chunk with Index = index })
+                            |> Seq.toList
+                        ctx.Store.SaveChunks(ctx.Info.Id, checkpoints)
+                    failure |> Option.iter raise
 
-                    if remaining <> 0 then
+                    if leases |> Seq.exists (fun lease -> not lease.Chunk.Completed) then
                         raise (RequestFailure("分块未全部完成", true))
             | _ ->
                 use writer = new DiskWriter(dest, probe.Total)
+                ctx.Store.SaveChunks(ctx.Info.Id, [])
+                ctx.Store.SaveHttpSource(ctx.Info.Id, None)
                 ctx.Sink.SetConnections 1
                 do! ctx.Gate.WaitAsync ctx.Ct
 
@@ -257,7 +362,6 @@ module HttpDownload =
                                 downloadSingle
                                     transport
                                     probe
-                                    ctx.Info.Progress.Downloaded
                                     writer
                                     ctx.Limiter
                                     ctx.Sink
@@ -267,4 +371,22 @@ module HttpDownload =
                     ctx.Gate.Release() |> ignore
                     ctx.Sink.SetConnections 0
         }
-        :> Task
+
+    let start (ctx: SessionContext) : Task =
+        task {
+            let mutable finished = false
+            let mutable changes = 0
+            let mutable retries = ctx.Settings.MaxRetries
+            while not finished do
+                try
+                    do! attempt ctx (changes >= 2)
+                    finished <- true
+                with
+                | SourceChanged when changes < 3 && not ctx.Ct.IsCancellationRequested ->
+                    ctx.Store.SaveChunks(ctx.Info.Id, [])
+                    ctx.Store.SaveHttpSource(ctx.Info.Id, None)
+                    changes <- changes + 1
+                | ex when retries > 0 && HttpProbe.isTransient ex && not ctx.Ct.IsCancellationRequested ->
+                    retries <- retries - 1
+                    do! Task.Delay(300, ctx.Ct)
+        } :> Task

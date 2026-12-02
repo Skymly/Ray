@@ -25,7 +25,7 @@ module BrowserInbox =
                                 return { Bridge.accepted with Url = target.AbsoluteUri; Text = playlist }
                             else
                                 cancellation.ThrowIfCancellationRequested()
-                                manager.Add(url, manager.Settings.SaveDirectory, ?fileName = fileName, requestContext = context, protocol = protocol)
+                                manager.Add(url, "", ?fileName = fileName, requestContext = context, protocol = protocol)
                                 |> ignore
                                 return Bridge.accepted
                         with

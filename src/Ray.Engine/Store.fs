@@ -63,6 +63,32 @@ type TaskStore(dbPath: string) =
                 file_name_override TEXT
             );
             """
+        exec
+            """
+            CREATE TABLE IF NOT EXISTS task_integrity (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                source_validator TEXT,
+                source_length INTEGER,
+                expected_sha256 TEXT
+            );
+            """
+        exec """
+            CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS task_classification (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, category TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS task_save_choices (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                directory_override TEXT, category_choice TEXT
+            );
+            CREATE TABLE IF NOT EXISTS quota_holds (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS task_scans (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                result TEXT NOT NULL
+            );
+            """
 
     let add (cmd: SqliteCommand) name (value: obj) =
         cmd.Parameters.AddWithValue(name, if isNull value then box DBNull.Value else value)
@@ -111,10 +137,91 @@ type TaskStore(dbPath: string) =
 
     member internal _.DatabasePath = dbPath
 
+    member _.ReadPreference(key: string) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "SELECT value FROM preferences WHERE key=$key"
+            add cmd "$key" key
+            match cmd.ExecuteScalar() with :? string as value -> Some value | _ -> None)
+
+    member _.WritePreference(key: string, value: string) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "INSERT INTO preferences(key,value) VALUES($key,$value) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+            add cmd "$key" key
+            add cmd "$value" value
+            cmd.ExecuteNonQuery() |> ignore)
+
+    member _.SetCategory(id: TaskId, category: string) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "INSERT INTO task_classification(task_id,category) VALUES($id,$category) ON CONFLICT(task_id) DO UPDATE SET category=excluded.category"
+            add cmd "$id" (TaskId.toString id)
+            add cmd "$category" category
+            cmd.ExecuteNonQuery() |> ignore)
+
+    member _.CategoryOf(id: TaskId) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "SELECT category FROM task_classification WHERE task_id=$id"
+            add cmd "$id" (TaskId.toString id)
+            match cmd.ExecuteScalar() with :? string as value when value <> "" -> Some value | _ -> None)
+
+    member _.SaveChoices(id: TaskId, directory: string option, category: string option) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "INSERT INTO task_save_choices(task_id,directory_override,category_choice) VALUES($id,$directory,$category)"
+            add cmd "$id" (TaskId.toString id)
+            add cmd "$directory" (Option.toObj directory)
+            add cmd "$category" (Option.toObj category)
+            cmd.ExecuteNonQuery() |> ignore)
+
+    member _.LoadSaveChoices(id: TaskId) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "SELECT directory_override,category_choice FROM task_save_choices WHERE task_id=$id"
+            add cmd "$id" (TaskId.toString id)
+            use reader = cmd.ExecuteReader()
+            if reader.Read() then
+                let read index = if reader.IsDBNull index then None else Some(reader.GetString index)
+                Some(read 0, read 1)
+            else None)
+
+    member _.QuotaHolds() =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "SELECT task_id FROM quota_holds"
+            use reader = cmd.ExecuteReader()
+            [ while reader.Read() do yield TaskId.parse(reader.GetString 0) ])
+
+    member _.SetQuotaHold(id: TaskId, held: bool) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- if held then "INSERT OR IGNORE INTO quota_holds(task_id) VALUES($id)" else "DELETE FROM quota_holds WHERE task_id=$id"
+            add cmd "$id" (TaskId.toString id)
+            cmd.ExecuteNonQuery() |> ignore)
+
+    member _.SaveScan(id: TaskId, json: string) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "INSERT INTO task_scans(task_id,result) VALUES($id,$result) ON CONFLICT(task_id) DO UPDATE SET result=excluded.result"
+            add cmd "$id" (TaskId.toString id)
+            add cmd "$result" json
+            cmd.ExecuteNonQuery() |> ignore)
+
+    member _.LoadScan(id: TaskId) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "SELECT result FROM task_scans WHERE task_id=$id"
+            add cmd "$id" (TaskId.toString id)
+            match cmd.ExecuteScalar() with :? string as value -> Some value | _ -> None)
+
     member _.Upsert(info: TaskInfo) =
         lock sync (fun () -> upsert null info)
 
-    member _.Upsert(info: TaskInfo, context: RequestContext, queueId: Guid, position: int64, held: bool, ?fileNameOverride: string) =
+    member _.Upsert(info: TaskInfo, context: RequestContext, queueId: Guid, position: int64, held: bool,
+                    ?fileNameOverride: string, ?expectedSha256: string, ?category: string,
+                    ?directoryOverride: string, ?categoryChoice: string) =
         let protectedContext =
             if context = RequestContext.empty then null
             else
@@ -162,6 +269,20 @@ type TaskStore(dbPath: string) =
                 add membership "$position" position
                 add membership "$held" (if held then 1 else 0)
                 membership.ExecuteNonQuery() |> ignore
+                use options = conn.CreateCommand()
+                options.Transaction <- transaction
+                options.CommandText <-
+                    """
+                    INSERT INTO task_integrity(task_id,expected_sha256) VALUES($id,$hash);
+                    INSERT INTO task_classification(task_id,category) VALUES($id,$category);
+                    INSERT INTO task_save_choices(task_id,directory_override,category_choice) VALUES($id,$directory,$choice);
+                    """
+                add options "$id" (TaskId.toString info.Id)
+                add options "$hash" (Option.toObj expectedSha256)
+                add options "$category" (defaultArg category "")
+                add options "$directory" (Option.toObj directoryOverride)
+                add options "$choice" (Option.toObj categoryChoice)
+                options.ExecuteNonQuery() |> ignore
                 transaction.Commit()
             finally
                 exec "PRAGMA synchronous=NORMAL;")
@@ -241,14 +362,17 @@ type TaskStore(dbPath: string) =
 
     member _.SaveChunks(id: TaskId, chunks: Chunks.Chunk list) =
         lock sync (fun () ->
+            use transaction = conn.BeginTransaction()
             let key = TaskId.toString id
             use del = conn.CreateCommand()
+            del.Transaction <- transaction
             del.CommandText <- "DELETE FROM chunks WHERE task_id=$id"
             add del "$id" key
             del.ExecuteNonQuery() |> ignore
 
             for c in chunks do
                 use cmd = conn.CreateCommand()
+                cmd.Transaction <- transaction
                 cmd.CommandText <-
                     "INSERT INTO chunks (task_id, idx, offset, length, completed) VALUES ($id, $idx, $off, $len, $done)"
                 add cmd "$id" key
@@ -256,7 +380,50 @@ type TaskStore(dbPath: string) =
                 add cmd "$off" c.Offset
                 add cmd "$len" c.Length
                 add cmd "$done" (if c.Completed then 1 else 0)
-                cmd.ExecuteNonQuery() |> ignore)
+                cmd.ExecuteNonQuery() |> ignore
+            transaction.Commit())
+
+    member _.LoadHttpSource(id: TaskId) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "SELECT source_validator, source_length FROM task_integrity WHERE task_id=$id"
+            add cmd "$id" (TaskId.toString id)
+            use reader = cmd.ExecuteReader()
+            if reader.Read() && not (reader.IsDBNull 0) && not (reader.IsDBNull 1) then
+                Some(reader.GetString 0, reader.GetInt64 1)
+            else None)
+
+    member _.SaveHttpSource(id: TaskId, source: (string * int64) option) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- """
+                INSERT INTO task_integrity(task_id, source_validator, source_length) VALUES($id, $validator, $length)
+                ON CONFLICT(task_id) DO UPDATE SET source_validator=excluded.source_validator, source_length=excluded.source_length
+                """
+            add cmd "$id" (TaskId.toString id)
+            add cmd "$validator" (source |> Option.map (fst >> box) |> Option.defaultValue (box DBNull.Value))
+            add cmd "$length" (source |> Option.map (snd >> box) |> Option.defaultValue (box DBNull.Value))
+            cmd.ExecuteNonQuery() |> ignore)
+
+    member _.SetExpectedSha256(id: TaskId, value: string option) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- """
+                INSERT INTO task_integrity(task_id, expected_sha256) VALUES($id, $hash)
+                ON CONFLICT(task_id) DO UPDATE SET expected_sha256=excluded.expected_sha256
+                """
+            add cmd "$id" (TaskId.toString id)
+            add cmd "$hash" (value |> Option.map box |> Option.defaultValue (box DBNull.Value))
+            cmd.ExecuteNonQuery() |> ignore)
+
+    member _.ExpectedSha256(id: TaskId) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "SELECT expected_sha256 FROM task_integrity WHERE task_id=$id"
+            add cmd "$id" (TaskId.toString id)
+            match cmd.ExecuteScalar() with
+            | :? string as value -> Some value
+            | _ -> None)
 
     member _.LoadChunks(id: TaskId) =
         lock sync (fun () ->

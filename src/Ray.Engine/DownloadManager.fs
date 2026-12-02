@@ -8,6 +8,7 @@ open System.IO
 open System.Net.Http
 open System.Threading
 open System.Threading.Tasks
+open System.Text.Json
 open Microsoft.Data.Sqlite
 open Ray.Core
 
@@ -66,7 +67,7 @@ type private Runtime =
       Bytes: int64 ref
       Speed: Speedometer }
 
-type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClient, ?timeProvider: TimeProvider) =
+type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClient, ?timeProvider: TimeProvider) as this =
     let handlers = ConcurrentDictionary<Protocol, ProtocolHandler>()
     let tasks = Dictionary<TaskId, Runtime>()
     let active = Dictionary<TaskId, Runtime>()
@@ -76,6 +77,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
     let gate = new SemaphoreSlim(max 1 settings.GlobalConnections, max 1 settings.GlobalConnections)
     let scheduler = obj ()
     let clock = defaultArg timeProvider TimeProvider.System
+    let quota = TrafficQuota(store, clock)
     let queueStore = new QueueStore(store.DatabasePath)
     let queues = Dictionary<Guid, QueueDefinition>()
     let mutable timer: ITimer option = None
@@ -85,6 +87,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
 
     do
         limiter.SetLimit current.SpeedLimitBytesPerSecond
+        limiter.SetAccounting(fun bytes -> quota.Account bytes |> ignore)
         for definition in queueStore.LoadQueues() do
             queues.Add(definition.Queue.Id, definition)
 
@@ -123,6 +126,9 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                                 BytesPerSecond = rt.Speed.BytesPerSecond } })
 
                 maybePub ()
+                // Let the buffer which reached the quota finish its disk write
+                // before canceling, so even a small quota can make progress.
+                if quota.Exhausted then this.PauseForQuota()
 
             member _.SetDownloaded n =
                 let prev = Interlocked.Exchange(rt.Bytes, n)
@@ -141,6 +147,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                                         info.Progress.BytesPerSecond } })
 
                 maybePub ()
+                if quota.Exhausted then this.PauseForQuota()
 
             member _.SetTotal n =
                 withInfo rt (fun info ->
@@ -194,7 +201,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
 
     let sameUrl (left: string) (right: string) =
         match Uri.TryCreate(left, UriKind.Absolute), Uri.TryCreate(right, UriKind.Absolute) with
-        | (true, a), (true, b) when a.Scheme = Uri.UriSchemeHttp || a.Scheme = Uri.UriSchemeHttps -> a.Equals b
+        | (true, a), (true, b) when a.Scheme = Uri.UriSchemeHttp || a.Scheme = Uri.UriSchemeHttps || a.Scheme = Uri.UriSchemeFtp -> a.Equals b
         | _ -> String.Equals(left, right, StringComparison.OrdinalIgnoreCase)
 
     let findDuplicate (url: string) (context: RequestContext) =
@@ -277,6 +284,57 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
         chosen
 
     member _.Settings = current
+
+    member _.Quota = quota.Snapshot
+
+    member _.ScannerSettings = FileScanner.load store
+    member _.ConfigureScanner(settings: ScannerSettings) =
+        store.WritePreference("scanner", JsonSerializer.Serialize(FileScanner.validate settings))
+    member _.ScanOf(id: TaskId) =
+        store.LoadScan id |> Option.map (fun json -> JsonSerializer.Deserialize<ScanOutcome> json)
+
+    member private _.PauseForQuota() =
+        lock scheduler (fun () ->
+            if quota.Exhausted then
+                for rt in active.Values do
+                    if rt.StopAs.IsNone then
+                        store.SetQuotaHold(rt.Info.Id, true)
+                        stopRun rt Paused
+            queueChanged.Trigger())
+
+    member private this.UpdateQuota() =
+        let renewed = quota.AdvancePeriod()
+        if not quota.Exhausted then
+            for id in store.QuotaHolds() do
+                match tasks.TryGetValue id with
+                | true, rt when not (active.ContainsKey id) ->
+                    store.SetQuotaHold(id, false)
+                    if rt.Info.State = Paused then
+                        withInfo rt (fun info -> { info with State = Queued; Error = None })
+                        publish rt
+                | _ -> ()
+            if renewed then queueChanged.Trigger()
+
+    member this.ConfigureQuota(limit: int64, period: TimeSpan) =
+        lock scheduler (fun () ->
+            quota.Configure(limit, period)
+            this.UpdateQuota()
+            if quota.Exhausted then this.PauseForQuota()
+            this.TryStartQueued()
+            queueChanged.Trigger())
+
+    member _.ReadPreference(key) = store.ReadPreference key
+    member _.WritePreference(key, value) = store.WritePreference(key, value)
+
+    member _.Categories() =
+        store.ReadPreference "categories"
+        |> Option.map Classification.parse
+        |> Option.defaultValue Classification.defaults
+
+    member _.SaveCategories(rules: FileCategory list) =
+        store.WritePreference("categories", Classification.format (Classification.validate rules))
+
+    member _.CategoryOf(id) = store.CategoryOf id
 
     member _.Events = events.Publish
 
@@ -424,6 +482,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
         lock scheduler (fun () ->
             if not loaded then
                 let memberships = queueStore.LoadMembership()
+                let quotaHolds = store.QuotaHolds() |> Set.ofList
                 let legacy = ResizeArray<TaskId * QueueMembership>()
                 let mutable legacyPosition =
                     memberships.Values
@@ -448,6 +507,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
 
                     let recovered =
                         match info.State, memberInfo with
+                        | _, _ when quotaHolds.Contains info.Id -> { info with State = Paused; Error = Some "流量配额已用尽，等待新周期" }
                         | (Running | Queued), None -> { info with State = Paused }
                         | Running, Some _ -> { info with State = Queued }
                         | _ -> info
@@ -465,6 +525,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                     emit (TaskAdded recoveredInfo)
 
                 if legacy.Count > 0 then queueStore.Save(None, List.ofSeq legacy)
+                this.UpdateQuota()
                 this.EvaluateSchedules(true)
                 loaded <- true
                 this.TryStartQueued()
@@ -473,12 +534,17 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                     lock scheduler (fun () ->
                         if not closing then
                             try
+                                this.UpdateQuota()
                                 this.EvaluateSchedules(false)
                                 this.TryStartQueued()
                             with :? SqliteException as error when isBusy error -> ())), null, period, period)))
 
     member private this.Launch(rt: Runtime) =
         let id = rt.Info.Id
+        if this.ScannerSettings.Enabled then
+            store.SaveScan(id, JsonSerializer.Serialize(FileScanner.outcome "pending" "等待下载完成后扫描"))
+        elif (store.LoadScan id).IsSome then
+            store.SaveScan(id, JsonSerializer.Serialize(FileScanner.outcome "not-run" "本次未启用扫描"))
         let info = { rt.Info with State = Running; Error = None }
         persist info
         rt.StopAs <- None
@@ -491,6 +557,29 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
             { Info = rt.Info
               RequestContext = rt.RequestContext
               FileNameOverride = Option.orElse rt.FileNameOverride rt.Membership.RepeatFileName
+              ResolveDestination = fun suggested ->
+                  lock scheduler (fun () ->
+                      if rt.FileNameOverride.IsSome || rt.Membership.RepeatFileName.IsSome
+                         || rt.Info.Progress.Downloaded > 0L || File.Exists rt.Info.SavePath
+                         || not (store.LoadChunks id).IsEmpty then rt.Info.SavePath
+                      else
+                          let suggested = FileNames.sanitize suggested
+                          let directoryOverride, categoryChoice =
+                              store.LoadSaveChoices id
+                              |> Option.defaultValue (Some(Path.GetDirectoryName rt.Info.SavePath), store.CategoryOf id)
+                          let category = Classification.choose (this.Categories()) categoryChoice suggested
+                          let directory =
+                              directoryOverride
+                              |> Option.orElse (category |> Option.map (fun rule -> rule.Directory) |> Option.filter ((<>) ""))
+                              |> Option.defaultValue (Path.GetDirectoryName rt.Info.SavePath)
+                          let reserved =
+                              tasks.Values |> Seq.filter (fun value -> value.Info.Id <> id) |> Seq.map (fun value -> value.Info.SavePath)
+                              |> fun paths -> HashSet<string>(paths, StringComparer.OrdinalIgnoreCase)
+                          let path = reservePath reserved directory suggested
+                          store.SetCategory(id, category |> Option.map (fun rule -> rule.Name) |> Option.defaultValue "")
+                          withInfo rt (fun info -> { info with SavePath = path; FileName = Path.GetFileName path })
+                          persist rt.Info
+                          path)
               Settings = current
               Store = store
               Http = http
@@ -505,6 +594,26 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                 match handlers.TryGetValue context.Info.Protocol with
                 | true, handler -> do! handler context
                 | _ -> failure <- Some "没有对应的下载协议处理器"
+                context.Ct.ThrowIfCancellationRequested()
+                match failure, store.ExpectedSha256 id with
+                | None, Some expected ->
+                    use stream = File.OpenRead rt.Info.SavePath
+                    let! digest = Security.Cryptography.SHA256.HashDataAsync(stream, context.Ct)
+                    let actual = Convert.ToHexString digest
+                    if not (String.Equals(actual, expected, StringComparison.OrdinalIgnoreCase)) then
+                        store.SaveChunks(id, [])
+                        store.SaveHttpSource(id, None)
+                        failure <- Some $"SHA-256 校验失败：预期 {expected}，实际 {actual}"
+                | _ -> ()
+                let scanner = this.ScannerSettings
+                if failure.IsNone && scanner.Enabled then
+                    store.SaveScan(id, JsonSerializer.Serialize(FileScanner.outcome "pending" "正在扫描…"))
+                    publish rt
+                    let! result = FileScanner.scan scanner rt.Info.SavePath context.Ct
+                    store.SaveScan(id, JsonSerializer.Serialize result)
+                    if result.Status <> "passed" then failure <- Some result.Message
+                elif not scanner.Enabled && (store.LoadScan id).IsSome then
+                    store.SaveScan(id, JsonSerializer.Serialize(FileScanner.outcome "not-run" "本次未启用扫描"))
             with ex ->
                 failure <- Some(safeError context.Info.Protocol ex)
 
@@ -517,6 +626,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                         stopSpeed rt
                         let state, error =
                             match rt.StopAs, failure with
+                            | Some Paused, _ when store.QuotaHolds() |> List.contains id -> Paused, Some "流量配额已用尽，等待新周期"
                             | Some state, _ -> state, None
                             | None, Some message -> Failed, Some message
                             | None, None -> Completed, None
@@ -546,7 +656,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
 
     member private this.TryStartQueued() =
         let slots = current.MaxConcurrentTasks - active.Count
-        if not closing && slots > 0 then
+        if not closing && not quota.Exhausted && slots > 0 then
             let candidates =
                 tasks.Values
                 |> Seq.filter (fun rt ->
@@ -565,11 +675,17 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
 
     member this.Add
         (url: string, saveDir: string, ?queueId: Guid, ?addOnly: bool, ?fileName: string,
-         ?requestContext: RequestContext, ?protocol: Protocol) =
+         ?requestContext: RequestContext, ?protocol: Protocol, ?expectedSha256: string, ?category: string) =
         lock scheduler (fun () ->
             if closing then invalidOp "Ray 正在退出"
             let trimmed = if isNull url then "" else url.Trim()
             if String.IsNullOrWhiteSpace trimmed then invalidArg "url" "URL 为空"
+            let expectedHash =
+                expectedSha256
+                |> Option.map (fun value -> value.Trim().ToUpperInvariant())
+                |> Option.filter ((<>) "")
+            if expectedHash |> Option.exists (fun value -> value.Length <> 64 || not (Seq.forall Uri.IsHexDigit value)) then
+                invalidArg "expectedSha256" "预期 SHA-256 必须是 64 位十六进制字符串"
 
             let selectedQueue = defaultArg queueId DownloadQueue.DefaultId
             queueDefinition selectedQueue |> ignore
@@ -577,8 +693,26 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
             if (protocol = Http || protocol = Hls) && (RequestContext.tryHttpUri trimmed).IsNone then
                 invalidArg "url" "请输入有效的 HTTP 或 HTTPS 下载地址"
 
+            let trimmed, rawRequest =
+                let context = defaultArg requestContext RequestContext.empty
+                if protocol = Ftp && context.ProxyUrl <> "" then
+                    invalidArg "requestContext" "FTP 暂不支持任务代理，请清空代理配置"
+                if protocol <> Ftp then trimmed, context
+                else
+                    match Uri.TryCreate(trimmed, UriKind.Absolute) with
+                    | true, uri when uri.Scheme = "ftp" && uri.Host <> "" ->
+                        let clean = UriBuilder(uri, UserName = "", Password = "", Fragment = "")
+                        if uri.UserInfo = "" then clean.Uri.AbsoluteUri, context
+                        elif context.Username <> "" || context.Password <> "" then
+                            invalidArg "requestContext" "请在 FTP 地址或请求参数中选择一处填写凭据"
+                        else
+                            let parts = uri.UserInfo.Split(':', 2)
+                            clean.Uri.AbsoluteUri,
+                            { context with Username = Uri.UnescapeDataString parts[0]
+                                           Password = if parts.Length > 1 then Uri.UnescapeDataString parts[1] else "" }
+                    | _ -> invalidArg "url" "请输入有效的 FTP 文件地址"
             let request =
-                match RequestContext.validate (defaultArg requestContext RequestContext.empty) with
+                match RequestContext.validate rawRequest with
                 | Ok context -> context
                 | Error message -> invalidArg "requestContext" message
 
@@ -591,8 +725,13 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                 |> Option.filter (String.IsNullOrWhiteSpace >> not)
                 |> Option.map FileNames.sanitize
 
-            Directory.CreateDirectory saveDir |> ignore
             let name = overrideName |> Option.defaultWith (fun () -> FileNames.fromUrl trimmed)
+            let directoryOverride = if String.IsNullOrWhiteSpace saveDir then None else Some(Path.GetFullPath saveDir)
+            let selectedCategory = Classification.choose (this.Categories()) category name
+            let saveDir =
+                if not (String.IsNullOrWhiteSpace saveDir) then saveDir
+                else selectedCategory |> Option.map (fun rule -> rule.Directory) |> Option.filter ((<>) "") |> Option.defaultValue current.SaveDirectory
+            Directory.CreateDirectory saveDir |> ignore
             let dest = reservePath (reservedPaths ()) (Path.GetFullPath saveDir) name
             let progress = { Progress.empty with Total = FileNames.magnetSize trimmed }
             let membership =
@@ -613,7 +752,10 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                   Error = None
                   CreatedAt = clock.GetUtcNow() }
 
-            store.Upsert(info, request, membership.QueueId, membership.Position, membership.Held, ?fileNameOverride = overrideName)
+            store.Upsert(info, request, membership.QueueId, membership.Position, membership.Held,
+                         ?fileNameOverride = overrideName, ?expectedSha256 = expectedHash,
+                         ?category = (selectedCategory |> Option.map _.Name),
+                         ?directoryOverride = directoryOverride, ?categoryChoice = category)
             let rt = makeRuntime info membership request overrideName None
             tasks.Add(info.Id, rt)
             emit (TaskAdded info)
@@ -623,6 +765,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
 
     member _.Pause(id: TaskId) =
         lock scheduler (fun () ->
+            store.SetQuotaHold(id, false)
             match tasks.TryGetValue id with
             | true, rt when rt.Info.State = Running -> stopRun rt Paused
             | true, rt when rt.Info.State = Queued ->
@@ -635,6 +778,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
     member this.Resume(id: TaskId) =
         lock scheduler (fun () ->
             match tasks.TryGetValue id with
+            | true, _ when quota.Exhausted -> ()
             | true, rt when rt.ContextError.IsNone && (rt.Info.State = Paused || rt.Info.State = Failed || rt.Info.State = Queued) ->
                 let membership =
                     { rt.Membership with
@@ -648,6 +792,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
 
     member this.Cancel(id: TaskId) =
         lock scheduler (fun () ->
+            store.SetQuotaHold(id, false)
             match tasks.TryGetValue id with
             | true, rt when rt.Info.State = Running -> stopRun rt Canceled
             | true, rt when rt.Info.State <> Completed ->

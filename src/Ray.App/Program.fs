@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Threading
 open Avalonia
+open Avalonia.Media
 open Ray.Browser
 open Ray.Core
 
@@ -19,7 +20,7 @@ module Program =
         with _ ->
             ()
 
-    [<EntryPoint>]
+    [<EntryPoint; STAThread>]
     let main args =
         AppDomain.CurrentDomain.UnhandledException.Add(fun e ->
             match e.ExceptionObject with
@@ -40,6 +41,7 @@ module Program =
                     .Configure<App>()
                     .UsePlatformDetect()
                     .WithInterFont()
+                    .With(FontManagerOptions(FontFallbacks = [| FontFallback(FontFamily = FontFamily("Microsoft YaHei UI")) |]))
                     .LogToTrace()
                     .StartWithClassicDesktopLifetime(args)
             finally

@@ -185,11 +185,15 @@ module TorrentDownload =
 
                 if not (String.IsNullOrWhiteSpace path) then
                     ctx.Sink.SetSavePath path
+            elif ctx.FileNameOverride.IsSome then
+                ctx.Sink.SetSavePath ctx.Info.SavePath
             elif not (String.IsNullOrWhiteSpace manager.ContainingDirectory) then
                 ctx.Sink.SetSavePath manager.ContainingDirectory
 
     let private displayName (manager: TorrentManager) (ctx: SessionContext) =
-        if not (String.IsNullOrWhiteSpace manager.Name) && manager.Name <> "metadata" then
+        if ctx.FileNameOverride.IsSome then
+            Path.GetFileName ctx.Info.SavePath
+        elif not (String.IsNullOrWhiteSpace manager.Name) && manager.Name <> "metadata" then
             manager.Name
         else
             ctx.Info.FileName
@@ -345,6 +349,12 @@ module TorrentDownload =
             let mutable manager = added
             addTrackers manager
 
+            let mutable accounted = manager.Monitor.DataBytesReceived
+            let account () =
+                let received = manager.Monitor.DataBytesReceived
+                ctx.Limiter.AccountBytes(max 0L (received - accounted))
+                accounted <- received
+
             let download () = task {
                 do! ensureStarted manager
 
@@ -356,16 +366,27 @@ module TorrentDownload =
                 if not manager.HasMetadata && url.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) then
                     let link = Trackers.sanitizeMagnet (MagnetLink.Parse url)
                     let! resolved = resolveMetadata engine manager saveDir link ctx.Ct
+                    if not (obj.ReferenceEquals(manager, resolved)) then accounted <- 0L
                     manager <- resolved
 
+                if ctx.FileNameOverride.IsSome && manager.HasMetadata then
+                    let root = manager.ContainingDirectory
+                    for file in manager.Files do
+                        let target =
+                            if manager.Files.Count = 1 then ctx.Info.SavePath
+                            else Path.Combine(ctx.Info.SavePath, Path.GetRelativePath(root, file.FullPath))
+                        if not (String.Equals(file.FullPath, target, StringComparison.OrdinalIgnoreCase)) then
+                            Directory.CreateDirectory(Path.GetDirectoryName target) |> ignore
+                            do! manager.MoveFileAsync(file, target)
                 applyPaths manager ctx
 
                 if not (String.IsNullOrWhiteSpace manager.Name) && manager.Name <> "metadata" then
-                    ctx.Sink.SetFileName manager.Name
+                    ctx.Sink.SetFileName (displayName manager ctx)
 
                 let mutable retriedIo = false
 
                 while not ctx.Ct.IsCancellationRequested && not manager.Complete do
+                    account ()
                     report manager ctx
 
                     match manager.State with
@@ -383,6 +404,7 @@ module TorrentDownload =
 
                     do! Task.Delay(500, ctx.Ct)
 
+                account ()
                 if manager.Complete && not (isNull manager.Torrent) then
                     applyPaths manager ctx
                     ctx.Sink.SetDownloaded manager.Torrent.Size
@@ -407,6 +429,7 @@ module TorrentDownload =
                 with _ ->
                     ()
 
+            account ()
             match outcome with
             | Ok () -> ()
             | Result.Error ex -> Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex

@@ -12,9 +12,20 @@ type ProbeResult =
       CanSendSensitive: bool
       FileName: string
       Total: int64 option
-      AcceptRanges: bool }
+      AcceptRanges: bool
+      Validator: string option }
 
 module HttpProbe =
+    // RFC 9110: weak tags cannot be used for If-Range. A modification date is
+    // strong enough only when it precedes the response Date by at least 60 s.
+    let validator (resp: HttpResponseMessage) =
+        let tag = resp.Headers.ETag
+        if not (isNull tag) && not tag.IsWeak then Some(tag.ToString())
+        elif resp.Content.Headers.LastModified.HasValue && resp.Headers.Date.HasValue
+             && resp.Headers.Date.Value - resp.Content.Headers.LastModified.Value >= TimeSpan.FromSeconds 60. then
+            Some(resp.Content.Headers.LastModified.Value.ToUniversalTime().ToString("R"))
+        else None
+
     let private fileNameFrom (resp: HttpResponseMessage) (uri: Uri) =
         let fromHeader =
             let cd = resp.Content.Headers.ContentDisposition
@@ -54,6 +65,13 @@ module HttpProbe =
         DownloadResponse.ensureSuccess resp
 
         let contentRange = resp.Content.Headers.ContentRange
+        if resp.Content.Headers.ContentEncoding.Count > 0 then
+            raise (RequestFailure("服务器未返回 identity 编码，无法保证下载字节一致性", false))
+        if resp.StatusCode = HttpStatusCode.PartialContent &&
+           (isNull contentRange || contentRange.Unit <> "bytes" || not contentRange.HasRange
+            || not contentRange.HasLength || contentRange.From.Value <> 0L
+            || contentRange.To.Value <> 0L || contentRange.Length.Value < 1L) then
+            raise (RequestFailure("服务器返回无效的 Content-Range", false))
 
         let totalFromRange =
             if isNull contentRange || not contentRange.HasLength then
@@ -88,7 +106,8 @@ module HttpProbe =
               CanSendSensitive = chosen.CanSendSensitive
               FileName = fileNameFrom resp chosen.Uri
               Total = total
-              AcceptRanges = rangesOk }
+              AcceptRanges = rangesOk
+              Validator = validator resp }
     }
 
     let probe (http: HttpClient) (url: string) (ct: CancellationToken) = task {

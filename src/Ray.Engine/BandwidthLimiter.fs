@@ -10,6 +10,10 @@ type BandwidthLimiter() =
     let mutable bytesPerSecond = 0L
     let mutable available = 0.0
     let mutable last = Stopwatch.GetTimestamp()
+    let mutable account: int64 -> unit = ignore
+
+    member _.SetAccounting(callback) = account <- callback
+    member _.AccountBytes(bytes: int64) = if bytes > 0L then account bytes
 
     member _.SetLimit(limit: int64 option) =
         lock gate (fun () ->
@@ -17,6 +21,8 @@ type BandwidthLimiter() =
             available <- float bytesPerSecond)
 
     member _.WaitAsync(bytes: int, ct: CancellationToken) = task {
+        if bytes > 0 then account (int64 bytes)
+        ct.ThrowIfCancellationRequested()
         if bytesPerSecond <= 0L || bytes <= 0 then
             return ()
         else

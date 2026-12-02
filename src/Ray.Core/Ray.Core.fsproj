@@ -7,6 +7,7 @@
     <Compile Include="Types.fs" />
     <Compile Include="RequestContext.fs" />
     <Compile Include="FileNames.fs" />
+    <Compile Include="Classification.fs" />
     <Compile Include="ProtocolDetect.fs" />
     <Compile Include="Format.fs" />
     <Compile Include="Chunks.fs" />

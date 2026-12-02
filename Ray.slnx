@@ -7,6 +7,7 @@
     <Project Path="src/Ray.Engine/Ray.Engine.fsproj" />
     <Project Path="src/Ray.Hls/Ray.Hls.fsproj" />
     <Project Path="src/Ray.Http/Ray.Http.fsproj" />
+    <Project Path="src/Ray.Ftp/Ray.Ftp.fsproj" />
     <Project Path="src/Ray.Torrent/Ray.Torrent.fsproj" />
   </Folder>
   <Folder Name="/tests/">

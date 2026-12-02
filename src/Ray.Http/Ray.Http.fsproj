@@ -3,9 +3,14 @@
     <Compile Include="RequestTransport.fs" />
     <Compile Include="HttpProbe.fs" />
     <Compile Include="HttpDownloader.fs" />
+    <Compile Include="SiteCrawler.fs" />
+    <Compile Include="ZipPreview.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Ray.Core\Ray.Core.fsproj" />
     <ProjectReference Include="..\Ray.Engine\Ray.Engine.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="AngleSharp" Version="1.11.0" />
   </ItemGroup>
 </Project>

@@ -44,7 +44,7 @@ type RequestTransport private (http: HttpClient, ownsClient: bool, origin: Uri, 
                 PooledConnectionLifetime = TimeSpan.FromMinutes 5.0,
                 PooledConnectionIdleTimeout = TimeSpan.FromMinutes 2.0,
                 MaxConnectionsPerServer = 32,
-                AutomaticDecompression = DecompressionMethods.All)
+                AutomaticDecompression = DecompressionMethods.None)
 
         proxy |> Option.iter (fun value -> handler.Proxy <- value)
         let http = new HttpClient(handler, true)
@@ -80,7 +80,7 @@ type RequestTransport private (http: HttpClient, ownsClient: bool, origin: Uri, 
 
     member _.Origin = origin
 
-    member _.Get(uri: Uri, range: RangeHeaderValue option, ct: CancellationToken, ?allowSensitive: bool) = task {
+    member _.Get(uri: Uri, range: RangeHeaderValue option, ct: CancellationToken, ?allowSensitive: bool, ?ifRange: string) = task {
         let mutable target =
             RequestContext.tryHttpUri uri.OriginalString
             |> Option.defaultWith (fun () -> raise (RequestFailure("请求地址必须为 HTTP(S) URL，且不可包含用户名和密码", false)))
@@ -92,6 +92,8 @@ type RequestTransport private (http: HttpClient, ownsClient: bool, origin: Uri, 
         while received.IsNone do
             use message = new HttpRequestMessage(HttpMethod.Get, target)
             range |> Option.iter (fun value -> message.Headers.Range <- value)
+            ifRange |> Option.iter (addHeader message "If-Range")
+            addHeader message "Accept-Encoding" "identity"
             addHeader message "User-Agent" context.UserAgent
 
             if canSendSensitive then

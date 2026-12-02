@@ -1,29 +1,50 @@
 :root {
   color-scheme: light dark;
-  font: 14px/1.5 system-ui, sans-serif;
-  --bg: #f7f8fc;
+  font: 14px/1.5 Inter, "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --bg: #f4f6fa;
   --surface: #fff;
   --text: #1b2435;
   --muted: #535d6f;
   --line: #dbe1eb;
   --warning: #913512;
-  --accent: #2255b4;
+  --input: #fbfcff;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --on-accent: white;
+  --hover: #eaf0f9;
+  --shadow: 0 2px 8px #1924370a;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #171c28; --surface: #202838; --text: #e8eefb; --muted: #aab6ce; --line: #3b4964; --warning: #ffb796; --accent: #285bbd; }
+  :root {
+    --bg: #111318;
+    --surface: #191d26;
+    --input: #141820;
+    --text: #ecf1f9;
+    --muted: #a4b1c5;
+    --line: #303746;
+    --warning: #f3c66f;
+    --accent: #3b82f6;
+    --accent-hover: #60a5fa;
+    --on-accent: #081423;
+    --hover: #242b38;
+    --shadow: 0 2px 8px #0002;
+  }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); }
 body.popup { width: 365px; padding: 16px; }
 body.options { padding: 32px 16px; }
-main { max-width: 560px; margin: 0 auto; }
+main { max-width: 560px; margin: 0 auto; padding: 22px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }
 header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 h1 { font-size: 20px; margin: 0; }
 button, select, input { font: inherit; }
-button { border: 1px solid var(--accent); border-radius: 7px; background: var(--accent); color: #fff; padding: 6px 10px; cursor: pointer; }
+button { border: 1px solid var(--accent); border-radius: 6px; background: var(--accent); color: var(--on-accent); padding: 6px 10px; font-weight: 600; cursor: pointer; }
+button:hover:enabled { background: var(--accent-hover); }
 button.secondary { background: var(--surface); color: var(--text); border-color: var(--line); }
+button.secondary:hover:enabled { background: var(--hover); }
+:is(button, select, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 button:disabled { opacity: .64; cursor: default; }
-input[type=text], input[type=password], select { border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--surface); color: var(--text); min-width: 0; }
+input[type=text], input[type=password], select { border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px; background: var(--input); color: var(--text); min-width: 0; }
 input[type=text], input[type=password] { width: 100%; }
 input[type=checkbox] { accent-color: var(--accent); }
 small { color: var(--muted); }
@@ -32,7 +53,7 @@ form label:not(.toggle) { margin-top: 14px; font-weight: 600; }
 .toggle { display: flex; align-items: center; gap: 6px; }
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
 .controls select { flex: 1; }
-.video { display: grid; gap: 3px; margin-top: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
+.video { display: grid; gap: 3px; margin-top: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); box-shadow: var(--shadow); }
 .video strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .video details { color: var(--muted); margin-top: 3px; }
 .video details input { margin-top: 6px; }

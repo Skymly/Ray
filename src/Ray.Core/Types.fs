@@ -11,6 +11,7 @@ module TaskId =
 
 type Protocol =
     | Http
+    | Ftp
     | Hls
     | Torrent
 
@@ -18,12 +19,14 @@ module Protocol =
     let toString =
         function
         | Http -> "http"
+        | Ftp -> "ftp"
         | Hls -> "hls"
         | Torrent -> "torrent"
 
     let parse (s: string) =
         match s.ToLowerInvariant() with
         | "http" -> Http
+        | "ftp" -> Ftp
         | "hls" -> Hls
         | "torrent" -> Torrent
         | other -> failwith $"unknown protocol: {other}"

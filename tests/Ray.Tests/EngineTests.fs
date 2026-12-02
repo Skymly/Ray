@@ -6,6 +6,7 @@ open System.IO
 open System.Net.Http
 open System.Threading
 open System.Threading.Tasks
+open Microsoft.Data.Sqlite
 open Xunit
 open Ray.Core
 open Ray.Engine
@@ -26,6 +27,28 @@ let private hangingHandler (started: ManualResetEventSlim) =
             with :? OperationCanceledException -> ()
         }
         :> Task
+
+[<Fact>]
+let ``expected checksum survives restart and fails on mismatching file`` () =
+    let tmp, destDir = tempWorkspace ()
+    let db = Path.Combine(tmp, "ray.db")
+    let settings = { EngineSettings.defaults with SaveDirectory = destDir }
+    let id =
+        use http = new HttpClient()
+        use store = new TaskStore(db)
+        use manager = new DownloadManager(settings, store, http)
+        let info = manager.Add("https://example.test/hash.bin", destDir, addOnly = true,
+                               expectedSha256 = String.replicate 64 "0")
+        info.Id
+    use resumedHttp = new HttpClient()
+    use resumedStore = new TaskStore(db)
+    use resumed = new DownloadManager(settings, resumedStore, resumedHttp)
+    resumed.Register(Http, fun session -> task { File.WriteAllText(session.Info.SavePath, "abc") })
+    resumed.LoadPersisted()
+    resumed.Resume id
+    let current () = Assert.Single(resumed.Snapshot())
+    Assert.True(SpinWait.SpinUntil((fun () -> (current ()).State = Failed), 5000))
+    Assert.Contains("SHA-256 校验失败", (current ()).Error.Value)
 
 [<Fact>]
 let ``remove while waiting for magnet metadata drops the task and does not resurrect`` () =
@@ -167,6 +190,141 @@ let private waitForState manager id state =
 
 let private noWorkUntilCanceled (ctx: SessionContext) =
     Task.Delay(Timeout.InfiniteTimeSpan, ctx.Ct)
+
+[<Theory>]
+[<InlineData("clean", "passed")>]
+[<InlineData("threat", "threat")>]
+[<InlineData("error", "failed")>]
+let ``post download scanner preserves literal paths and persists distinct results`` mode expected =
+    let tmp, destDir = tempWorkspace ()
+    let db = Path.Combine(tmp, "ray.db")
+    let audit = Path.Combine(tmp, "scanner-argument.txt")
+    let script = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "..", "scripts", "mock-scanner.ps1"))
+    let executable = Path.Combine(Environment.GetFolderPath Environment.SpecialFolder.System, "WindowsPowerShell", "v1.0", "powershell.exe")
+    let settings = { EngineSettings.defaults with SaveDirectory = destDir }
+    let id =
+        use http = new HttpClient()
+        use store = new TaskStore(db)
+        use manager = new DownloadManager(settings, store, http)
+        manager.ConfigureScanner
+            { FileScanner.defaults with Enabled = true; Executable = executable
+                                        Arguments = [| "-NoProfile"; "-NonInteractive"; "-File"; script; "{file}"; mode; audit |] }
+        (manager.Add("https://example.test/scan", "", fileName = "scan [a]& 中文.bin", addOnly = true)).Id
+    do
+        use http = new HttpClient()
+        use store = new TaskStore(db)
+        use manager = new DownloadManager(settings, store, http)
+        manager.Register(Http, fun ctx -> task {
+            File.WriteAllText(ctx.Info.SavePath, "scanner fixture")
+            ctx.Sink.SetTotal 15L
+            ctx.Sink.AddBytes 15L
+        })
+        manager.LoadPersisted()
+        manager.Resume id
+        let current () = Assert.Single(manager.Snapshot())
+        Assert.True(SpinWait.SpinUntil((fun () -> [ Completed; Failed ] |> List.contains (current ()).State), 15000))
+        Assert.Equal(Some expected, manager.ScanOf id |> Option.map _.Status)
+        Assert.Equal((current ()).SavePath, File.ReadAllText audit)
+        Assert.Equal((if mode = "clean" then Completed else Failed), (current ()).State)
+    use http = new HttpClient()
+    use store = new TaskStore(db)
+    use manager = new DownloadManager(settings, store, http)
+    manager.LoadPersisted()
+    Assert.Equal(Some expected, manager.ScanOf id |> Option.map _.Status)
+    Assert.True manager.ScannerSettings.Enabled
+
+[<Fact>]
+let ``quota usage survives restart and new period resumes only quota paused tasks`` () =
+    let tmp, destDir = tempWorkspace ()
+    let db = Path.Combine(tmp, "ray.db")
+    let clock = ManualClock(DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero))
+    let settings = { EngineSettings.defaults with SaveDirectory = destDir }
+    let manualId, quotaId =
+        use http = new HttpClient()
+        use store = new TaskStore(db)
+        use manager = new DownloadManager(settings, store, http, clock)
+        manager.LoadPersisted()
+        manager.ConfigureQuota(64L, TimeSpan.FromMinutes 1.)
+        manager.Register(Http, fun ctx -> task {
+            if ctx.Info.Url.EndsWith "/quota" then
+                do! ctx.Limiter.WaitAsync(64, ctx.Ct)
+                ctx.Sink.AddBytes 64L
+            do! Task.Delay(Timeout.InfiniteTimeSpan, ctx.Ct)
+        })
+        let manual = manager.Add("https://example.test/manual", "")
+        manager.Pause manual.Id
+        waitForState manager manual.Id Paused
+        let quota = manager.Add("https://example.test/quota", "")
+        waitForState manager quota.Id Paused
+        Assert.Equal(64L, manager.Quota.UsedBytes)
+        Assert.Contains("配额", (manager.Snapshot() |> List.find (fun info -> info.Id = quota.Id)).Error.Value)
+        manual.Id, quota.Id
+    use http = new HttpClient()
+    use store = new TaskStore(db)
+    use manager = new DownloadManager(settings, store, http, clock)
+    manager.Register(Http, fun ctx -> task {
+        do! ctx.Limiter.WaitAsync(3, ctx.Ct)
+        File.WriteAllText(ctx.Info.SavePath, "abc")
+        ctx.Sink.AddBytes 3L
+    })
+    manager.LoadPersisted()
+    Assert.Equal(64L, manager.Quota.UsedBytes)
+    Assert.Equal(Paused, status manager quotaId)
+    clock.Advance(TimeSpan.FromMinutes 1.)
+    waitForState manager quotaId Completed
+    Assert.Equal(Paused, status manager manualId)
+    Assert.Equal(3L, manager.Quota.UsedBytes)
+
+[<Fact>]
+let ``manual pause overrides a quota hold before renewal`` () =
+    let tmp, destDir = tempWorkspace ()
+    let clock = ManualClock(DateTimeOffset.UtcNow)
+    use http = new HttpClient()
+    use store = new TaskStore(Path.Combine(tmp, "ray.db"))
+    use manager = new DownloadManager({ EngineSettings.defaults with SaveDirectory = destDir }, store, http, clock)
+    manager.LoadPersisted()
+    manager.ConfigureQuota(1L, TimeSpan.FromSeconds 1.)
+    manager.Register(Http, fun ctx -> task {
+        do! ctx.Limiter.WaitAsync(1, ctx.Ct)
+        ctx.Sink.AddBytes 1L
+    })
+    let task = manager.Add("https://example.test/quota", "")
+    waitForState manager task.Id Paused
+    manager.Pause task.Id
+    clock.Advance(TimeSpan.FromSeconds 2.)
+    Assert.Equal(Paused, status manager task.Id)
+
+[<Fact>]
+let ``classification and directory priority are independent from queue and survive restart`` () =
+    let tmp, destDir = tempWorkspace ()
+    let db = Path.Combine(tmp, "ray.db")
+    let categoryDir = Path.Combine(tmp, "documents")
+    let explicitDir = Path.Combine(tmp, "once")
+    let settings = { EngineSettings.defaults with SaveDirectory = destDir }
+    let ids =
+        use http = new HttpClient()
+        use store = new TaskStore(db)
+        use manager = new DownloadManager(settings, store, http)
+        manager.SaveCategories [ { Name = "文件"; Extensions = "pdf,txt"; Directory = categoryDir } ]
+        let queue = manager.CreateQueue "稍后"
+        let auto = manager.Add("https://example.test/a.PDF", "", addOnly = true, queueId = queue.Id)
+        let explicit = manager.Add("https://example.test/b.pdf", explicitDir, addOnly = true)
+        let globalDefault = manager.Add("https://example.test/c.bin", "", addOnly = true)
+        let selected = manager.Add("https://example.test/d.bin", "", category = "文件", addOnly = true)
+        Assert.Equal(categoryDir, Path.GetDirectoryName auto.SavePath)
+        Assert.Equal(explicitDir, Path.GetDirectoryName explicit.SavePath)
+        Assert.Equal(destDir, Path.GetDirectoryName globalDefault.SavePath)
+        Assert.Equal(categoryDir, Path.GetDirectoryName selected.SavePath)
+        Assert.Equal(queue.Id, manager.QueueOf auto.Id)
+        auto.Id, explicit.Id
+    use http = new HttpClient()
+    use store = new TaskStore(db)
+    use manager = new DownloadManager(settings, store, http)
+    manager.LoadPersisted()
+    Assert.Equal("文件", (Assert.Single(manager.Categories())).Name)
+    Assert.Equal(Some "文件", manager.CategoryOf(fst ids))
+    let explicit = manager.Snapshot() |> List.find (fun info -> info.Id = snd ids)
+    Assert.Equal(explicitDir, Path.GetDirectoryName explicit.SavePath)
 
 [<Fact>]
 let ``named queue order, add-only state and plan survive restart`` () =
@@ -412,10 +570,10 @@ let ``manual resume in a stopped queue waits for the actual active download slot
     waitForState manager second.Id Running
 
 [<Fact>]
-let ``legacy active task keeps its history and enters default queue paused`` () =
+let ``old SQLite schema upgrades and keeps legacy active task history paused`` () =
     let tmp, destDir = tempWorkspace ()
     use http = new HttpClient()
-    use store = new TaskStore(Path.Combine(tmp, "ray.db"))
+    let db = Path.Combine(tmp, "ray.db")
     let legacy =
         { Id = TaskId.create ()
           Url = "https://example.test/legacy.bin"
@@ -426,7 +584,24 @@ let ``legacy active task keeps its history and enters default queue paused`` () 
           Progress = { Progress.empty with Downloaded = 42L }
           Error = None
           CreatedAt = DateTimeOffset.UtcNow }
-    store.Upsert legacy
+    do
+        use oldDatabase = new SqliteConnection($"Data Source={db};Pooling=False")
+        oldDatabase.Open()
+        use command = oldDatabase.CreateCommand()
+        command.CommandText <-
+            """
+            CREATE TABLE tasks(id TEXT PRIMARY KEY,url TEXT NOT NULL,file_name TEXT NOT NULL,save_path TEXT NOT NULL,
+                               protocol TEXT NOT NULL,state TEXT NOT NULL,downloaded INTEGER NOT NULL,total INTEGER,error TEXT,created_at TEXT NOT NULL);
+            CREATE TABLE chunks(task_id TEXT NOT NULL,idx INTEGER NOT NULL,offset INTEGER NOT NULL,length INTEGER NOT NULL,completed INTEGER NOT NULL,PRIMARY KEY(task_id,idx));
+            INSERT INTO tasks VALUES($id,$url,'legacy.bin',$path,'http','running',42,NULL,NULL,$created);
+            INSERT INTO chunks VALUES($id,0,0,42,1);
+            """
+        command.Parameters.AddWithValue("$id", TaskId.toString legacy.Id) |> ignore
+        command.Parameters.AddWithValue("$url", legacy.Url) |> ignore
+        command.Parameters.AddWithValue("$path", legacy.SavePath) |> ignore
+        command.Parameters.AddWithValue("$created", legacy.CreatedAt.ToString "o") |> ignore
+        command.ExecuteNonQuery() |> ignore
+    use store = new TaskStore(db)
     use manager = new DownloadManager(EngineSettings.defaults, store, http)
     manager.Register(Http, noWorkUntilCanceled)
     manager.LoadPersisted()
@@ -434,3 +609,7 @@ let ``legacy active task keeps its history and enters default queue paused`` () 
         { legacy with State = Paused },
         manager.QueueTasks(DownloadQueue.DefaultId) |> List.exactlyOne
     )
+    Assert.Equal(42L, (store.LoadChunks legacy.Id |> List.exactlyOne).Length)
+    Assert.Equal(None, store.ExpectedSha256 legacy.Id)
+    Assert.False manager.ScannerSettings.Enabled
+    Assert.Equal(0L, manager.Quota.LimitBytes)

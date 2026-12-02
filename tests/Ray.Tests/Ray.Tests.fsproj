@@ -9,6 +9,7 @@
     <Compile Include="QueueUiTests.fs" />
     <Compile Include="PlaylistTests.fs" />
     <Compile Include="HttpTests.fs" />
+    <Compile Include="FtpTests.fs" />
     <Compile Include="EngineTests.fs" />
     <Compile Include="SettingsTests.fs" />
     <Compile Include="TrackersTests.fs" />
