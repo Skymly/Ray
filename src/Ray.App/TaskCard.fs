@@ -128,8 +128,14 @@ let view model dispatch (info: TaskInfo) =
     let category = model.TaskCategories.TryFind info.Id
     let scan = model.ScanResults.TryFind info.Id
     let source =
-        match RequestContext.tryHttpUri info.Url with
-        | Some uri when uri.Query <> "" || uri.Fragment <> "" -> uri.GetLeftPart UriPartial.Path + "…"
+        match Uri.TryCreate(info.Url, UriKind.Absolute) with
+        | true, uri when uri.Scheme = "magnet" ->
+            uri.Query.TrimStart('?').Split('&')
+            |> Array.tryFind (fun part -> part.StartsWith("xt=", StringComparison.OrdinalIgnoreCase))
+            |> Option.map (fun identity -> "magnet:?" + identity + "…")
+            |> Option.defaultValue "magnet:…"
+        | true, uri when uri.Query <> "" || uri.Fragment <> "" || uri.UserInfo <> "" ->
+            UriBuilder(uri, UserName = "", Password = "").Uri.GetLeftPart(UriPartial.Path) + "…"
         | _ -> info.Url
     let size =
         match info.Progress.Total with

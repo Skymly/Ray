@@ -14,6 +14,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Ray.Browser\Ray.Browser.fsproj" />
+    <AvaloniaResource Include="..\..\browser\icon.png" Link="Assets\ray.png" />
+    <Compile Include="DesktopInstance.fs" />
     <Compile Include="Shell.fs" />
     <Compile Include="Theme.fs" />
     <Compile Include="UiComponents.fs" />

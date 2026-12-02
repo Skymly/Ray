@@ -27,22 +27,13 @@ module Program =
             | :? exn as ex -> logCrash ex
             | _ -> ())
 
-        let name = Bridge.pipeName (EngineSettings.appDataDirectory ()) + ".desktop"
-        use desktop = new Mutex(false, name)
-        let acquired =
-            try desktop.WaitOne 0
-            with :? AbandonedMutexException -> true
-
-        if not acquired then
-            0
+        use instance = new DesktopInstance(EngineSettings.appDataDirectory ())
+        if not instance.IsPrimary then 0
         else
-            try
-                AppBuilder
-                    .Configure<App>()
-                    .UsePlatformDetect()
-                    .WithInterFont()
-                    .With(FontManagerOptions(FontFallbacks = [| FontFallback(FontFamily = FontFamily("Microsoft YaHei UI")) |]))
-                    .LogToTrace()
-                    .StartWithClassicDesktopLifetime(args)
-            finally
-                desktop.ReleaseMutex()
+            AppBuilder
+                .Configure<App>()
+                .UsePlatformDetect()
+                .WithInterFont()
+                .With(FontManagerOptions(FontFallbacks = [| FontFallback(FontFamily = FontFamily("Microsoft YaHei UI")) |]))
+                .LogToTrace()
+                .StartWithClassicDesktopLifetime(args)

@@ -157,6 +157,13 @@ let private settings model dispatch =
     columns "1.05*,1.25*,1.2*" 16. [
         stack 6. [
             title "常规与剪贴板"
+            field "外观主题" (ComboBox.create [
+                ComboBox.name "ThemeMode"
+                ComboBox.dataItems ["深色"; "浅色"; "跟随系统"]
+                ComboBox.selectedIndex (if model.ThemeMode = "system" then 2 elif model.ThemeMode = "light" then 1 else 0)
+                ComboBox.onSelectedIndexChanged (SelectTheme >> dispatch)
+            ])
+            check "关闭窗口时最小化到托盘" model.CloseToTray (SetCloseToTray >> dispatch)
             check "自动监测 Windows 剪贴板下载链接" model.ClipboardEnabled (SetClipboardEnabled >> dispatch)
         ]
         stack 6. [

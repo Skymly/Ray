@@ -17,36 +17,30 @@ type private Speedometer() =
     let mutable total = 0L
     let window = Stopwatch.Frequency * 2L
 
+    let trim now =
+        let mutable expired = true
+        while expired && samples.Count > 0 do
+            let struct (time, bytes) = samples.Peek()
+            expired <- now - time > window
+            if expired then
+                samples.Dequeue() |> ignore
+                total <- total - bytes
+
     member _.Add(n: int64) =
-        let now = Stopwatch.GetTimestamp()
-
         lock samples (fun () ->
+            let now = Stopwatch.GetTimestamp()
+            trim now
             samples.Enqueue(struct (now, n))
-            total <- total + n
-
-            let rec trim () =
-                if samples.Count > 0 then
-                    let struct (t, b) = samples.Peek()
-
-                    if now - t > window then
-                        samples.Dequeue() |> ignore
-                        total <- total - b
-                        trim ()
-
-            trim ()
-
-            if samples.Count = 0 then
-                total <- 0L)
+            total <- total + n)
 
     member _.BytesPerSecond =
         lock samples (fun () ->
-            if samples.Count = 0 then
-                0L
+            let now = Stopwatch.GetTimestamp()
+            trim now
+            if samples.Count = 0 then 0L
             else
-                let now = Stopwatch.GetTimestamp()
-                let struct (t0, _) = samples.Peek()
-                let dt = float (now - t0) / float Stopwatch.Frequency
-                if dt <= 0.05 then 0L else int64 (float total / dt))
+                let struct (first, _) = samples.Peek()
+                int64 (float total / max 1. (Stopwatch.GetElapsedTime(first, now).TotalSeconds)))
 
     member _.Reset() =
         lock samples (fun () ->
@@ -374,7 +368,11 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
     member _.Snapshot() =
         lock scheduler (fun () ->
             tasks.Values
-            |> Seq.map (fun r -> r.Info)
+            |> Seq.map (fun rt ->
+                let info = rt.Info
+                if info.Protocol <> Torrent && info.State = Running then
+                    { info with Progress = { info.Progress with BytesPerSecond = rt.Speed.BytesPerSecond } }
+                else info)
             |> Seq.sortBy (fun t -> t.CreatedAt)
             |> Seq.toList)
 

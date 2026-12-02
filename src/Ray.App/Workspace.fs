@@ -73,12 +73,17 @@ module Workspace =
           FileName: string
           Drafts: Draft list
           BatchAddOnly: bool
+          ThemeMode: string
+          CloseToTray: bool
           ClipboardEnabled: bool
           QuotaLimitText: string
           QuotaPeriodText: string
           Quota: QuotaSnapshot
           Tasks: TaskInfo list
           Status: string option
+          SortIndex: int
+          Facet: string
+          SpeedSamples: int64 list
           Search: string
           Dragging: bool
           CompactComposer: bool
@@ -120,6 +125,8 @@ module Workspace =
         | SetUrl of string
         | OpenTools
         | ClipboardObserved of string
+        | SelectTheme of int
+        | SetCloseToTray of bool
         | SetClipboardEnabled of bool
         | SetQuotaLimit of string
         | SetQuotaPeriod of string
@@ -174,6 +181,10 @@ module Workspace =
         | RefreshTasks
         | ClearStatus
         | SetStatus of string
+        | SetSort of int
+        | SelectFacet of string
+        | SampleSpeed
+        | ShowSettings
         | SetSearch of string
         | DragChanged of bool
         | SetCompactComposer of bool
@@ -313,12 +324,17 @@ module Workspace =
           FileName = ""
           Drafts = []
           BatchAddOnly = false
+          ThemeMode = Theme.mode (services.Manager.ReadPreference "theme")
+          CloseToTray = services.Manager.ReadPreference "tray.close" = Some "true"
           ClipboardEnabled = services.Manager.ReadPreference "clipboard.enabled" = Some "true"
           QuotaLimitText = if services.Manager.Quota.LimitBytes > 0L then (decimal services.Manager.Quota.LimitBytes / 1048576M).ToString(CultureInfo.InvariantCulture) else ""
           QuotaPeriodText = (decimal services.Manager.Quota.PeriodSeconds / 60M).ToString(CultureInfo.InvariantCulture)
           Quota = services.Manager.Quota
           Tasks = tasks
           Status = if paused > 0 then Some $"已恢复 {tasks.Length} 个任务，其中 {paused} 个已暂停" else None
+          SortIndex = 0
+          Facet = ""
+          SpeedSamples = []
           Search = ""
           Dragging = false
           CompactComposer = false
@@ -410,6 +426,16 @@ module Workspace =
         | ToolsClosed -> { model with ToolsOpen = false }, Cmd.none
         | DragChanged hovering -> { model with Dragging = hovering }, Cmd.none
         | SetCompactComposer compact -> { model with CompactComposer = compact }, Cmd.none
+        | SelectTheme index when index >= 0 && index < 3 ->
+            let choice = [|"dark"; "light"; "system"|][index]
+            if choice <> model.ThemeMode then
+                manager.WritePreference("theme", choice)
+                Theme.apply Avalonia.Application.Current choice
+            { model with ThemeMode = choice }, Cmd.none
+        | SelectTheme _ -> model, Cmd.none
+        | SetCloseToTray enabled ->
+            manager.WritePreference("tray.close", if enabled then "true" else "false")
+            { model with CloseToTray = enabled }, Cmd.none
         | SetClipboardEnabled enabled ->
             manager.WritePreference("clipboard.enabled", if enabled then "true" else "false")
             services.SetClipboardEnabled enabled
@@ -656,6 +682,18 @@ module Workspace =
         | RefreshTasks -> refreshQueues manager { model with Tasks = manager.Snapshot() }, Cmd.none
         | ClearStatus -> { model with Status = None; StatusError = false }, Cmd.none
         | SetStatus s -> { model with Status = Some s; StatusError = true }, Cmd.none
+        | SetSort i when i >= 0 && i <= 5 -> { model with SortIndex = i }, Cmd.none
+        | SetSort _ -> model, Cmd.none
+        | SelectFacet facet -> { model with Facet = facet }, Cmd.none
+        | SampleSpeed ->
+            let tasks = manager.Snapshot()
+            let total = tasks |> List.sumBy (fun t -> if t.State = Running then t.Progress.BytesPerSecond else 0L)
+            let chunks =
+                match model.DetailTask with
+                | Some id when tasks |> List.exists (fun t -> t.Id = id && t.State = Running) -> manager.ChunkMap id
+                | _ -> model.DetailChunks
+            { model with Tasks = tasks; DetailChunks = chunks; SpeedSamples = total :: List.truncate 29 model.SpeedSamples }, Cmd.none
+        | ShowSettings -> { model with OpenPanel = Some Settings }, Cmd.none
         | SetSearch text -> { model with Search = text }, Cmd.none
         | Dismiss when model.PendingRemove.IsSome -> { model with PendingRemove = None }, Cmd.none
         | Dismiss when model.OpenPanel = Some Batch -> { model with OpenPanel = None; Drafts = [] }, Cmd.none
@@ -767,4 +805,9 @@ module Workspace =
         let clipboard dispatch =
             services.ClipboardChanged.Subscribe(fun text ->
                 Dispatcher.UIThread.Post(fun () -> dispatch (ClipboardObserved text)))
-        [ [ "engine" ], start; [ "queue" ], queue; [ "clipboard" ], clipboard ]
+        let samples dispatch =
+            let timer = DispatcherTimer(Interval = TimeSpan.FromSeconds 1.)
+            timer.Tick.Add(fun _ -> dispatch SampleSpeed)
+            timer.Start()
+            { new IDisposable with member _.Dispose() = timer.Stop() }
+        [ ["speed"], samples; [ "engine" ], start; [ "queue" ], queue; [ "clipboard" ], clipboard ]

@@ -90,21 +90,38 @@ let private composer model dispatch =
     ])
 
 let private toolbar model dispatch =
-    let filter label group = button (if model.Filter = group then "selected" else "quiet") label label (SetFilter group) dispatch
-    columns "Auto,*,Auto" 10. [
+    let quiet = if model.CompactComposer then "small" else "quiet"
+    let filter label group = button (if model.Filter = group then "selected" else quiet) label label (SetFilter group) dispatch
+    let facets = [ ""; "HTTP"; "FTP"; "HLS"; "BT"; for rule in model.Categories do "分类 · " + rule.Name ]
+    columns "Auto,*,Auto,Auto,Auto" 5. [
         row 2. [filter "全部" All; filter "进行中" Active; filter "已完成" Done]
         TextBox.create [
             TextBox.name "TaskSearch"
             TextBox.placeHolderText "搜索文件名、链接或分类"
-            TextBox.horizontalAlignment HorizontalAlignment.Left
-            TextBox.width 190.
+            TextBox.minWidth 64.
             TextBox.text model.Search
             TextBox.onTextChanged (SetSearch >> dispatch)
         ]
+        ComboBox.create [
+            ComboBox.name "TaskSort"
+            ComboBox.tip "任务排序"
+            ComboBox.width 103.
+            ComboBox.dataItems [if model.SelectedQueue.IsSome then "队列顺序" else "默认排序"; "最新添加"; "文件名称"; "完成进度"; "当前速度"; "文件大小"]
+            ComboBox.selectedIndex model.SortIndex
+            ComboBox.onSelectedIndexChanged (SetSort >> dispatch)
+        ]
+        ComboBox.create [
+            ComboBox.name "TaskFacet"
+            ComboBox.tip "按协议或分类筛选"
+            ComboBox.width 110.
+            ComboBox.dataItems ("全部类型" :: List.tail facets)
+            ComboBox.selectedIndex (facets |> List.tryFindIndex ((=) model.Facet) |> Option.defaultValue 0)
+            ComboBox.onSelectedIndexChanged (fun i -> List.tryItem i facets |> Option.iter (SelectFacet >> dispatch))
+        ]
         row 4. [
-            button "quiet" "全部暂停" "暂停所有任务" PauseAll dispatch
-            button "quiet" "全部继续" "继续可恢复的任务" ResumeAll dispatch
-            button "quiet" "清除已完成" "从列表清除已完成的任务" ClearCompleted dispatch
+            button quiet "全部暂停" "暂停所有任务" PauseAll dispatch
+            button quiet "全部继续" "继续可恢复的任务" ResumeAll dispatch
+            button quiet "清除已完成" "从列表清除已完成的任务" ClearCompleted dispatch
         ]
     ]
 
@@ -122,7 +139,17 @@ let private visibleTasks model =
          | All -> true
          | Active -> t.State <> Completed && t.State <> Canceled
          | Done -> t.State = Completed)
+        && (model.Facet = "" || Format.protocol t.Protocol = model.Facet ||
+            model.TaskCategories.TryFind t.Id |> Option.exists (fun name -> "分类 · " + name = model.Facet))
         && (query = "" || matches t.FileName || matches t.Url || model.TaskCategories.TryFind t.Id |> Option.exists matches))
+    |> fun matches ->
+        match model.SortIndex with
+        | 1 -> List.sortByDescending _.CreatedAt matches
+        | 2 -> matches |> List.sortWith (fun a b -> StringComparer.OrdinalIgnoreCase.Compare(a.FileName, b.FileName))
+        | 3 -> matches |> List.sortByDescending (fun t -> Progress.percent t.Progress)
+        | 4 -> matches |> List.sortByDescending _.Progress.BytesPerSecond
+        | 5 -> matches |> List.sortByDescending _.Progress.Total
+        | _ -> matches
 
 let private emptyList model =
     Border.create [
@@ -153,7 +180,20 @@ let private banner message error dispatch =
         ])
     ]
 
-let private statusBar model =
+let private sparkline samples =
+    let peak = samples |> List.fold max 1L |> float
+    let points = Points()
+    for i, sample in samples |> List.rev |> List.indexed do
+        points.Add(Point(float (30 - samples.Length + i) * 2.4, 16. - 14. * float sample / peak))
+    Polyline.create [
+        Polyline.name "SpeedTrend"
+        Polyline.width 72.; Polyline.height 18.
+        Polyline.stroke Theme.blue; Polyline.strokeThickness 1.6
+        Polyline.points points
+        Polyline.tip "最近 30 秒总下载速度"
+    ]
+
+let private statusBar model dispatch =
     let active = model.Tasks |> List.filter (fun t -> t.State = Running)
     let queued = model.Tasks |> List.filter (fun t -> t.State = Queued)
     let speed = active |> List.sumBy _.Progress.BytesPerSecond
@@ -166,13 +206,14 @@ let private statusBar model =
                 caption $"下载中 {active.Length}"
                 caption $"排队 {queued.Length}"
                 caption $"总计 {model.Tasks.Length}"
-                if model.ClipboardEnabled then pill "剪贴板监测" Theme.blue Theme.blueTint
-                if model.Quota.LimitBytes > 0L then pill $"配额 {Format.bytes model.Quota.UsedBytes} / {Format.bytes model.Quota.LimitBytes}" Theme.amber Theme.amberTint
+                button "small" (if model.ClipboardEnabled then "剪贴板监测" else "剪贴板关") "打开剪贴板设置" ShowSettings dispatch
+                if model.Quota.LimitBytes > 0L then button "selected" $"配额 {Format.bytes model.Quota.UsedBytes} / {Format.bytes model.Quota.LimitBytes}" "打开配额设置" ShowSettings dispatch
                 match model.AppliedLimit with
-                | Some limit -> caption $"限速 {Format.speed limit}"
+                | Some limit -> button "selected" $"限速 {Format.speed limit}" "打开限速设置" ShowSettings dispatch
                 | None -> ()
             ]
             row 6. [
+                sparkline model.SpeedSamples
                 caption "总速度"
                 TextBlock.create [ TextBlock.text (Format.speed speed); TextBlock.foreground Theme.blue; TextBlock.fontFamily Theme.mono ]
             ]
@@ -237,7 +278,7 @@ let view model dispatch =
                     ]
                 ]
             ]
-            Border.create [ Grid.row 3; Border.child (statusBar model) ]
+            Border.create [ Grid.row 3; Border.child (statusBar model dispatch) ]
             if model.Dragging then dropOverlay ()
         ]
     ]

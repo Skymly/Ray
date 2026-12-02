@@ -38,7 +38,7 @@
     <Setter Property="FontWeight" Value="SemiBold"/>
     <Setter Property="Background" Value="{DynamicResource RayAccent}"/>
     <Setter Property="BorderBrush" Value="Transparent"/>
-    <Setter Property="Foreground" Value="#081423"/>
+    <Setter Property="Foreground" Value="{DynamicResource RayOnAccent}"/>
   </Style>
   <Style Selector="Button.danger">
     <Setter Property="Background" Value="{DynamicResource RayRedTint}"/>
@@ -77,7 +77,7 @@
     <Setter Property="CornerRadius" Value="5"/>
   </Style>
   <Style Selector="TextBox">
-    <Setter Property="PlaceholderForeground" Value="#97A5BA"/>
+    <Setter Property="PlaceholderForeground" Value="{DynamicResource RayMuted}"/>
     <Setter Property="VerticalContentAlignment" Value="Center"/>
   </Style>
   <Style Selector="ComboBox">

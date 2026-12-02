@@ -58,7 +58,7 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
         Assert.True(SpinWait.SpinUntil((fun () -> (Assert.Single(manager.QueueTasks queue.Id)).State = Completed), 5000))
 
         AppBuilder.Configure<Application>().UseHeadless(AvaloniaHeadlessPlatformOptions()).SetupWithoutStarting() |> ignore
-        Application.Current.Styles.Add(FluentTheme())
+        Theme.install Application.Current
         let window = MainWindow(manager, ignore)
         window.Show()
 
@@ -75,6 +75,35 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
 
         try
             dispatch ()
+            click "设置"
+            click "下载工具"
+            let tool = window.OwnedWindows |> Seq.exactlyOne
+            let selector = controls<ComboBox> window |> Seq.find (fun control -> control.Name = "ThemeMode")
+            selector.SelectedIndex <- 1
+            dispatch ()
+            Assert.Equal(Some "light", manager.ReadPreference "theme")
+            Assert.Equal(Styling.ThemeVariant.Light, tool.ActualThemeVariant)
+            Assert.Equal(Media.Color.Parse("#EFF3F8"), (tool.Background :?> Media.ISolidColorBrush).Color)
+            window.Width <- 840.
+            window.Height <- 520.
+            window.SetRenderScaling(1.5)
+            tool.Width <- 840.
+            tool.Height <- 520.
+            tool.SetRenderScaling(1.5)
+            dispatch ()
+            for name in ["QueueSelector"; "TaskFacet"; "TaskSort"; "DownloadUrl"] do
+                let control = controls<Control> window |> Seq.find (fun c -> c.Name = name)
+                let origin = control.TranslatePoint(Point(), window).Value
+                Assert.InRange(origin.X, 0., window.ClientSize.Width - control.Bounds.Width + 1.)
+            Assert.Equal(1.5, tool.RenderScaling)
+            selector.SelectedIndex <- 2
+            dispatch ()
+            Assert.Equal(Styling.ThemeVariant.Default, Application.Current.RequestedThemeVariant)
+            selector.SelectedIndex <- 0
+            dispatch ()
+            Assert.Equal(Styling.ThemeVariant.Dark, window.ActualThemeVariant)
+            tool.Close()
+            click "设置"
             store.SaveChunks(original.Id, [ { Index = 0; Offset = 0L; Length = 13L; Completed = true } ])
             click "详情"
             Assert.Single(controls<Grid> window |> Seq.filter (fun grid -> grid.Name = "ChunkMap")) |> ignore
@@ -143,6 +172,23 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
             Assert.Equal(once, Path.GetDirectoryName second.SavePath)
             Assert.Equal(queue.Id, manager.QueueOf first.Id)
             Assert.Equal(directory, manager.Settings.SaveDirectory)
+            let combo name = controls<ComboBox> window |> Seq.find (fun c -> c.Name = name)
+            (combo "TaskSort").SelectedIndex <- 2
+            dispatch ()
+            let pdfNames () =
+                controls<TextBlock> window |> Seq.map _.Text |> Seq.filter (fun name -> name = "first.pdf" || name = "two.pdf") |> Seq.toList
+            Assert.True((pdfNames () = ["first.pdf"; "two.pdf"]), "sorted task cards")
+            (combo "TaskFacet").SelectedIndex <- 2
+            dispatch ()
+            Assert.Empty(pdfNames ())
+            (combo "TaskFacet").SelectedIndex <- 1
+            dispatch ()
+            edit "搜索文件名、链接或分类" "first"
+            Assert.True((pdfNames () = ["first.pdf"]), "combined search and protocol")
+            click "已完成"
+            Assert.Empty(pdfNames ())
+            click "全部"
+            edit "搜索文件名、链接或分类" ""
             edit "留空：使用分类目录或全局默认目录" once
             click "设为默认"
             Assert.Equal(once, manager.Settings.SaveDirectory)
@@ -151,3 +197,20 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
     finally
         SqliteConnection.ClearAllPools()
         Directory.Delete(directory, true)
+
+[<Fact>]
+let ``second desktop signals the owner and independent data directories acquire their own lock`` () =
+    let root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))
+    use primary = new DesktopInstance(root)
+    Assert.True primary.IsPrimary
+    use woken = new ManualResetEventSlim(false)
+    use subscription = DesktopInstance.Listen(root, woken.Set)
+    let mutable isolated = false
+    let check = Thread(ThreadStart(fun () ->
+        use other = new DesktopInstance(Path.Combine(root, "other"))
+        use second = new DesktopInstance(root + Path.DirectorySeparatorChar.ToString())
+        isolated <- other.IsPrimary && not second.IsPrimary))
+    check.Start()
+    Assert.True(check.Join(3000))
+    Assert.True isolated
+    Assert.True(woken.Wait(3000))

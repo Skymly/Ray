@@ -243,11 +243,44 @@ type App() =
 
     override this.Initialize() =
         Theme.install this
+        Theme.apply this (Theme.mode (manager.ReadPreference "theme"))
 
     override this.OnFrameworkInitializationCompleted() =
         match this.ApplicationLifetime with
         | :? IClassicDesktopStyleApplicationLifetime as desktop ->
-            desktop.MainWindow <- MainWindow(manager, SettingsStore.save)
+            let window = MainWindow(manager, SettingsStore.save)
+            desktop.MainWindow <- window
+            let show () =
+                window.Show()
+                if window.WindowState = WindowState.Minimized then window.WindowState <- WindowState.Normal
+                window.Activate()
+            let wake = DesktopInstance.Listen(appData, fun () -> Threading.Dispatcher.UIThread.Post show)
+            let menu = NativeMenu()
+            let item label action =
+                let entry = NativeMenuItem(Header = label)
+                entry.Click.Add(fun _ -> action ())
+                menu.Items.Add entry
+            item "显示主窗口" show
+            item "全部暂停" manager.PauseAll
+            item "全部继续" manager.ResumeAll
+            item "退出 Ray" (fun () -> desktop.Shutdown())
+            use asset = Platform.AssetLoader.Open(Uri("avares://Ray.App/Assets/ray.png"))
+            let tray = new TrayIcon(Icon = WindowIcon(asset), Menu = menu, ToolTipText = "Ray", IsVisible = true)
+            tray.Clicked.Add(fun _ -> show ())
+            let icons = TrayIcons()
+            icons.Add tray
+            TrayIcon.SetIcons(this, icons)
+            let trayStatus = Threading.DispatcherTimer(Interval = TimeSpan.FromSeconds 1.)
+            trayStatus.Tick.Add(fun _ ->
+                let active = manager.Snapshot() |> List.filter (fun task -> task.State = Running)
+                let speed = Format.speed (active |> List.sumBy _.Progress.BytesPerSecond)
+                tray.ToolTipText <- $"Ray · {active.Length} 个活跃任务 · {speed}")
+            trayStatus.Start()
+            window.Closing.Add(fun e ->
+                if e.CloseReason = WindowCloseReason.WindowClosing && manager.ReadPreference "tray.close" = Some "true" then
+                    e.Cancel <- true
+                    window.Hide())
+
             manager.LoadPersisted()
 
             let bridgeCancellation = new Threading.CancellationTokenSource()
@@ -255,7 +288,10 @@ type App() =
                 Threading.Tasks.Task.Run(Func<Threading.Tasks.Task>(fun () ->
                     BrowserInbox.start appData manager http bridgeCancellation.Token))
 
-            desktop.ShutdownRequested.Add(fun _ ->
+            desktop.Exit.Add(fun _ ->
+                wake.Dispose()
+                trayStatus.Stop()
+                tray.Dispose()
                 bridgeCancellation.Cancel()
                 try bridge.GetAwaiter().GetResult() with _ -> ()
                 bridgeCancellation.Dispose()
