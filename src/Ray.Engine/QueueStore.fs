@@ -179,7 +179,7 @@ type internal QueueStore(dbPath: string) =
 
         use deleteChunks = connection.CreateCommand()
         deleteChunks.Transaction <- transaction
-        deleteChunks.CommandText <- "DELETE FROM chunks WHERE task_id=$id;"
+        deleteChunks.CommandText <- "DELETE FROM chunks WHERE task_id=$id; DELETE FROM hls_checkpoint WHERE task_id=$id;"
         parameter deleteChunks "$id" id
         deleteChunks.ExecuteNonQuery() |> ignore
 

@@ -677,3 +677,62 @@ let ``selected HLS quality downloads only its playlist key and segments with sco
     let directFile, directBytes = download (origin + "/vod/360.m3u8") Hls (Some "browser-360p.ts") directContext
     Assert.Equal("browser-360p.ts", directFile)
     Assert.Equal<byte>(bytes, directBytes)
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``HLS sliding window checkpoints resume after restart and reject a changed playlist`` changeSource =
+    let root = Path.Combine(Path.GetTempPath(), "ray-tests", Guid.NewGuid().ToString("N"))
+    let db = Path.Combine(root, "ray.db")
+    let count = 192
+    let mutable version = 0
+    use release = new ManualResetEventSlim(false)
+    let body v index = Array.create 128 (byte ((v + index) % 251))
+    let serve request =
+        if request.Target = "/vod.m3u8" then
+            let entries = [ for i in 0 .. count - 1 -> $"#EXTINF:1,\n/{version}/{i}" ]
+            ok (Encoding.UTF8.GetBytes(String.concat "\n" (["#EXTM3U"] @ entries @ ["#EXT-X-ENDLIST"])))
+        else
+            let parts = request.Target.Split('/')
+            if parts[2] = "4" then release.Wait(TimeSpan.FromSeconds 10.) |> ignore
+            ok (body (int parts[1]) (int parts[2]))
+    use server = new LoopbackServer(serve)
+    let url = server.Start() + "/vod.m3u8"
+    let settings = { EngineSettings.defaults with SaveDirectory = root; ConnectionsPerTask = 4 }
+    try
+        let id =
+            use client = RequestTransport.CreateClient()
+            use store = new TaskStore(db)
+            use manager = new DownloadManager(settings, store, client)
+            manager.Register(Hls, HlsDownload.start)
+            let info = manager.Add(url, root)
+            Assert.True(SpinWait.SpinUntil((fun () -> server.Requests |> Array.exists (fun r -> r.Target = "/0/7")), 5000))
+            Thread.Sleep 100
+            Assert.Equal(9, server.Requests.Length) // playlist, four committed and four in the window
+            let partial = Assert.Single(manager.Snapshot())
+            Assert.Equal(512L, partial.Progress.Downloaded)
+            Assert.Equal(Some(int64 count * 128L), partial.Progress.Total)
+            manager.Pause info.Id
+            Assert.True(SpinWait.SpinUntil((fun () -> (Assert.Single(manager.Snapshot())).State = Paused), 5000))
+            info.Id
+        if changeSource then version <- 1
+        release.Set()
+        let before = server.Requests.Length
+        use client = RequestTransport.CreateClient()
+        use store = new TaskStore(db)
+        use manager = new DownloadManager(settings, store, client)
+        manager.Register(Hls, HlsDownload.start)
+        manager.LoadPersisted()
+        manager.Resume id
+        Assert.True(SpinWait.SpinUntil((fun () -> (Assert.Single(manager.Snapshot())).State = Completed), 10000))
+        let info = Assert.Single(manager.Snapshot())
+        let bytes = [| 0 .. count - 1 |] |> Array.collect (body version)
+        Assert.Equal<byte>(bytes, File.ReadAllBytes info.SavePath)
+        Assert.Equal(int64 bytes.Length, info.Progress.Downloaded)
+        Assert.Equal(Some(int64 bytes.Length), info.Progress.Total)
+        Assert.Equal((if changeSource then count + 1 else count - 3), server.Requests.Length - before)
+    finally
+        release.Set()
+        use connection = new SqliteConnection($"Data Source={db}")
+        SqliteConnection.ClearPool connection
+        if Directory.Exists root then Directory.Delete(root, true)

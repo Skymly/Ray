@@ -181,8 +181,8 @@ type App() =
     let appData = EngineSettings.appDataDirectory ()
     let settings = SettingsStore.load ()
     let store = new TaskStore(IO.Path.Combine(appData, "ray.db"))
-    let manager = new DownloadManager(settings, store, http)
     let torrentEngine = TorrentDownload.createEngine (IO.Path.Combine(appData, "torrent-cache"))
+    let manager = new DownloadManager(settings, store, http, setTorrentRate = TorrentDownload.setDownloadRate torrentEngine)
 
     do
         IO.Directory.CreateDirectory settings.SaveDirectory |> ignore

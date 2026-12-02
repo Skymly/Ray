@@ -2,6 +2,7 @@ namespace Ray.Hls
 
 open System
 open System.Collections.Concurrent
+open System.Collections.Generic
 open System.IO
 open System.Net.Http
 open System.Security.Cryptography
@@ -91,15 +92,15 @@ module HlsDownload =
 
         match parsed with
         | Error message -> return raise (RequestFailure(message, false))
-        | Ok kind -> return effective, canSendSensitive, kind
+        | Ok kind -> return effective, canSendSensitive, kind, text
     }
 
     let start (ctx: SessionContext) : Task =
         task {
             use transport = RequestTransport.Create(ctx.Http, ctx.Info.Url, ctx.RequestContext)
-            let! root, rootCanSendSensitive, first = fetchPlaylist transport transport.Origin true ctx.Ct
+            let! root, rootCanSendSensitive, first, firstText = fetchPlaylist transport transport.Origin true ctx.Ct
 
-            let! media, mediaUri, mediaCanSendSensitive =
+            let! media, mediaUri, mediaCanSendSensitive, playlistText =
                 task {
                     let selected = RequestContext.tryHttpUri ctx.RequestContext.HlsVariantUrl
 
@@ -113,15 +114,15 @@ module HlsDownload =
                                 |> List.tryFind (fun variant -> variant.Uri = target)
                                 |> Option.defaultWith (fun () -> raise (RequestFailure("所选清晰度已不在 HLS 播放列表中", false)))
 
-                        let! effective, canSendSensitive, second =
+                        let! effective, canSendSensitive, second, secondText =
                             fetchPlaylist transport variant.Uri rootCanSendSensitive ctx.Ct
 
                         match second with
-                        | Media m -> return m, effective, canSendSensitive
+                        | Media m -> return m, effective, canSendSensitive, secondText
                         | Master _ -> return raise (RequestFailure("暂不支持嵌套 HLS 主播放列表", false))
                     | Media _ when selected.IsSome ->
                         return raise (RequestFailure("HLS 主播放列表已变更，无法使用所选清晰度", false))
-                    | Media m -> return m, root, rootCanSendSensitive
+                    | Media m -> return m, root, rootCanSendSensitive, firstText
                 }
 
             if not media.Ended then
@@ -149,9 +150,6 @@ module HlsDownload =
                   | None -> ()
                   yield! media.Segments ]
 
-            let slots: TaskCompletionSource<byte[]>[] =
-                Array.init items.Length (fun _ -> TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously))
-
             use writer = new DiskWriter(dest, None)
             use stop = CancellationTokenSource.CreateLinkedTokenSource(ctx.Ct)
             let ct = stop.Token
@@ -169,53 +167,63 @@ module HlsDownload =
                         return key
                     }) ct)).Value
 
-            let workerCount = min ctx.Settings.ConnectionsPerTask (max 1 items.Length)
-            ctx.Sink.SetConnections workerCount
-            let mutable nextIndex = 0
+            let segments = Array.ofList items
+            let window = min segments.Length (max 1 ctx.Settings.ConnectionsPerTask)
+            let fingerprint =
+                Encoding.UTF8.GetBytes(mediaUri.GetLeftPart(UriPartial.Path) + "\n" + playlistText)
+                |> SHA256.HashData |> Convert.ToHexString
+            let completed, length =
+                ctx.Store.LoadHlsCheckpoint(ctx.Info.Id, fingerprint)
+                |> Option.filter (fun (count, length) ->
+                    count >= 0 && count <= segments.Length && length >= 0L && length <= FileInfo(dest).Length)
+                |> Option.defaultValue (0, 0L)
+            // Reset the checkpoint before truncation so a crash cannot revive an old prefix.
+            ctx.Store.SaveHlsCheckpoint(ctx.Info.Id, fingerprint, completed, length)
+            writer.SetLength length
+            let mutable offset = length
+            let report count =
+                if count > 0 then
+                    let estimate = int64 (decimal offset * decimal segments.Length / decimal count)
+                    ctx.Sink.SetTotal estimate
+                ctx.Sink.SetDownloaded offset
+            report completed
 
-            let worker () = task {
+            let fetch (seg: Segment) = task {
+                do! ctx.Gate.WaitAsync ct
                 try
-                    let mutable i = Interlocked.Increment &nextIndex - 1
-                    while i < items.Length do
-                        let seg = items[i]
-                        do! ctx.Gate.WaitAsync ct
-
-                        try
-                            let! raw =
-                                HttpProbe.retry
-                                    ctx.Settings.MaxRetries
-                                    (fun ct -> HttpDownload.fetchBytes transport mediaCanSendSensitive ctx.Limiter ctx.Sink seg.Uri ct)
-                                    ct
-
-                            let! plain = decrypt seg.Encryption getKey raw seg.Sequence
-                            slots[i].TrySetResult plain |> ignore
-                        finally
-                            ctx.Gate.Release() |> ignore
-
-                        i <- Interlocked.Increment &nextIndex - 1
-                with ex ->
-                    stop.Cancel()
-                    raise ex
+                    let! raw =
+                        HttpProbe.retry ctx.Settings.MaxRetries
+                            (HttpDownload.fetchBytes transport mediaCanSendSensitive ctx.Limiter seg.Uri) ct
+                    return! decrypt seg.Encryption getKey raw seg.Sequence
+                finally
+                    ctx.Gate.Release() |> ignore
             }
 
-            let workers = Array.init workerCount (fun _ -> worker () :> Task)
+            let pending = Queue<Task<byte[]>>()
+            let mutable next = completed
+            let fillWindow () =
+                while next < segments.Length && pending.Count < window do
+                    pending.Enqueue(fetch segments[next])
+                    next <- next + 1
 
-            let writeTask = task {
-                try
-                    let mutable offset = 0L
-                    for i in 0 .. items.Length - 1 do
-                        let! data = slots[i].Task.WaitAsync ct
-                        do! writer.WriteAsync(offset, ReadOnlyMemory data, ct)
-                        offset <- offset + int64 data.Length
-                        ctx.Sink.SetTotal offset
-                    writer.SetLength offset
-                with ex ->
-                    stop.Cancel()
-                    raise ex
-            }
-
+            ctx.Sink.SetConnections(min window (segments.Length - completed))
             try
-                do! Task.WhenAll(Array.append workers [| writeTask :> Task |])
+                try
+                    fillWindow ()
+                    for index in completed .. segments.Length - 1 do
+                        let! data = pending.Dequeue()
+                        do! writer.WriteAsync(offset, ReadOnlyMemory data, ct)
+                        writer.Flush()
+                        offset <- offset + int64 data.Length
+                        ctx.Store.SaveHlsCheckpoint(ctx.Info.Id, fingerprint, index + 1, offset)
+                        report (index + 1)
+                        fillWindow ()
+                with error ->
+                    stop.Cancel()
+                    try
+                        do! Task.WhenAll(pending |> Seq.cast<Task>)
+                    with _ -> ()
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw error
             finally
                 ctx.Sink.SetConnections 0
         }

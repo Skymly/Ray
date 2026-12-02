@@ -613,3 +613,109 @@ let ``old SQLite schema upgrades and keeps legacy active task history paused`` (
     Assert.Equal(None, store.ExpectedSha256 legacy.Id)
     Assert.False manager.ScannerSettings.Enabled
     Assert.Equal(0L, manager.Quota.LimitBytes)
+
+[<Theory>]
+[<InlineData(4)>]
+[<InlineData(8)>]
+let ``parallel reservations respect the aggregate bandwidth limit`` workers =
+    let limiter = BandwidthLimiter()
+    limiter.SetLimit(Some 100_000L)
+    let elapsed = Diagnostics.Stopwatch.StartNew()
+    let waits = Array.init workers (fun _ -> limiter.WaitAsync(100_000 / workers, CancellationToken.None) :> Task)
+    Task.WaitAll waits
+    Assert.InRange(elapsed.Elapsed.TotalSeconds, 0.97, 1.30)
+
+[<Fact>]
+let ``rate changes wake outstanding reservations and cancellation interrupts debt`` () =
+    let limiter = BandwidthLimiter()
+    limiter.SetLimit(Some 1L)
+    use cts = new CancellationTokenSource()
+    let canceled = limiter.WaitAsync(100, cts.Token)
+    cts.Cancel()
+    Assert.ThrowsAny<OperationCanceledException>(fun () -> canceled.GetAwaiter().GetResult()) |> ignore
+    let fast = limiter.WaitAsync(100, CancellationToken.None)
+    limiter.SetLimit(Some 100_000L)
+    Assert.True(fast.Wait(1000))
+    let slow = limiter.WaitAsync(20_000, CancellationToken.None)
+    limiter.SetLimit(Some 1L)
+    Assert.False(slow.Wait(300))
+    limiter.SetLimit(None)
+    Assert.True(slow.Wait(1000))
+
+[<Fact>]
+let ``manager applies initial and live bandwidth settings to MonoTorrent`` () =
+    let tmp, dest = tempWorkspace ()
+    let builder = MonoTorrent.Client.EngineSettingsBuilder()
+    builder.CacheDirectory <- tmp
+    builder.AllowPortForwarding <- false
+    builder.AllowLocalPeerDiscovery <- false
+    use engine = new MonoTorrent.Client.ClientEngine(builder.ToSettings())
+    use http = new HttpClient()
+    use store = new TaskStore(Path.Combine(tmp, "ray.db"))
+    let settings = { EngineSettings.defaults with SaveDirectory = dest; SpeedLimitBytesPerSecond = Some 50_000L }
+    use manager = new DownloadManager(settings, store, http, setTorrentRate = Ray.Torrent.TorrentDownload.setDownloadRate engine)
+    Assert.Equal(50_000, engine.Settings.MaximumDownloadRate)
+    manager.UpdateSettings { settings with SpeedLimitBytesPerSecond = Some 120_000L }
+    Assert.Equal(120_000, engine.Settings.MaximumDownloadRate)
+    manager.UpdateSettings { settings with SpeedLimitBytesPerSecond = None }
+    Assert.Equal(0, engine.Settings.MaximumDownloadRate)
+
+[<Fact>]
+let ``concurrent unallocated disk writes preserve every block`` () =
+    let tmp, _ = tempWorkspace ()
+    let path = Path.Combine(tmp, "parallel.bin")
+    let blocks = Array.init 256 (fun i -> Array.create 8192 (byte i))
+    do
+        use writer = new DiskWriter(path, None)
+        Parallel.For(0, blocks.Length, fun i ->
+            let index = (i * 101) % blocks.Length
+            writer.WriteAsync(int64 index * 8192L, ReadOnlyMemory blocks[index], CancellationToken.None).GetAwaiter().GetResult())
+        |> ignore
+        writer.Flush()
+    Assert.Equal<byte>(Array.concat blocks, File.ReadAllBytes path)
+
+[<Fact>]
+let ``progress notifications outnumber sqlite updates and pause flushes the last byte`` () =
+    let tmp, dest = tempWorkspace ()
+    let db = Path.Combine(tmp, "ray.db")
+    let settings = { EngineSettings.defaults with SaveDirectory = dest }
+    use finished = new ManualResetEventSlim(false)
+    let mutable notifications = 0
+    let id =
+        use http = new HttpClient()
+        use store = new TaskStore(db)
+        use manager = new DownloadManager(settings, store, http)
+        use audit = new SqliteConnection($"Data Source={db};Pooling=False")
+        audit.Open()
+        use command = audit.CreateCommand()
+        command.CommandText <- """CREATE TABLE writes(n INTEGER);
+            CREATE TRIGGER count_progress AFTER UPDATE ON tasks
+            WHEN NEW.downloaded <> OLD.downloaded BEGIN INSERT INTO writes VALUES(1); END"""
+        command.ExecuteNonQuery() |> ignore
+        use subscription = manager.Events.Subscribe(function
+            | TaskUpdated info when info.State = Running -> Interlocked.Increment(&notifications) |> ignore
+            | _ -> ())
+        manager.Register(Http, fun ctx -> task {
+            ctx.Sink.SetTotal 2000L
+            for _ in 1 .. 23 do
+                for _ in 1 .. 64 do ctx.Sink.AddBytes 1L
+                do! Task.Delay(105, ctx.Ct)
+            finished.Set()
+            do! Task.Delay(Timeout.Infinite, ctx.Ct) })
+        let id = manager.Add("https://example.test/write.bin", dest).Id
+        Assert.True(finished.Wait(10000))
+        command.CommandText <- "SELECT COUNT(*) FROM writes"
+        let writes = unbox<int64> (command.ExecuteScalar())
+        Assert.InRange(writes, 1L, 2L)
+        Assert.True(Volatile.Read(&notifications) >= 21)
+        manager.Pause id
+        Assert.True(SpinWait.SpinUntil((fun () -> (Assert.Single(manager.Snapshot())).State = Paused), 5000))
+        id
+    use http = new HttpClient()
+    use store = new TaskStore(db)
+    use manager = new DownloadManager(settings, store, http)
+    manager.LoadPersisted()
+    let restored = Assert.Single(manager.Snapshot())
+    Assert.Equal(id, restored.Id)
+    Assert.Equal(Paused, restored.State)
+    Assert.Equal(1472L, restored.Progress.Downloaded)

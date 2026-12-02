@@ -64,10 +64,10 @@ type private Runtime =
       mutable StopAs: TaskState option
       mutable Removed: bool
       mutable DeleteFile: bool
-      Bytes: int64 ref
       Speed: Speedometer }
 
-type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClient, ?timeProvider: TimeProvider) as this =
+type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClient, ?timeProvider: TimeProvider,
+                     ?setTorrentRate: int64 option -> unit) as this =
     let handlers = ConcurrentDictionary<Protocol, ProtocolHandler>()
     let tasks = Dictionary<TaskId, Runtime>()
     let active = Dictionary<TaskId, Runtime>()
@@ -85,8 +85,12 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
     let mutable closing = false
     let mutable current = EngineSettings.clamp settings
 
+    let applyRate limit =
+        setTorrentRate |> Option.iter (fun update -> update limit)
+        limiter.SetLimit limit
+
     do
-        limiter.SetLimit current.SpeedLimitBytesPerSecond
+        applyRate current.SpeedLimitBytesPerSecond
         limiter.SetAccounting(fun bytes -> quota.Account bytes |> ignore)
         for definition in queueStore.LoadQueues() do
             queues.Add(definition.Queue.Id, definition)
@@ -106,64 +110,49 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
         lock rt (fun () -> rt.Info <- f rt.Info)
 
     let mkSink (rt: Runtime) =
-        let lastPub = Stopwatch.StartNew()
+        let ui = Stopwatch.StartNew()
+        let disk = Stopwatch.StartNew()
 
         let maybePub () =
-            if lastPub.ElapsedMilliseconds >= 100L then
-                lastPub.Restart()
-                publish rt
+            let notify =
+                lock rt (fun () ->
+                    if disk.ElapsedMilliseconds >= 1800L then
+                        store.SaveRunningProgress(rt.Info.Id, rt.Info.Progress.Downloaded)
+                        disk.Restart()
+                    if ui.ElapsedMilliseconds >= 100L then
+                        ui.Restart()
+                        true
+                    else false)
+            if notify then
+                lock scheduler (fun () -> if not rt.Removed then emit (TaskUpdated rt.Info))
+
+        let progress update =
+            withInfo rt (fun info ->
+                let bytes = update info.Progress.Downloaded
+                let delta = bytes - info.Progress.Downloaded
+                if delta > 0L then rt.Speed.Add delta
+                { info with Progress = { info.Progress with Downloaded = bytes; BytesPerSecond = rt.Speed.BytesPerSecond } })
+            maybePub ()
+            if quota.Exhausted then this.PauseForQuota()
+
+        let metadata update =
+            let changed =
+                lock rt (fun () ->
+                    let next = update rt.Info
+                    if next = rt.Info then false
+                    else
+                        rt.Info <- next
+                        true)
+            if changed then publish rt
 
         { new ISessionSink with
-            member _.AddBytes n =
-                let d = Interlocked.Add(rt.Bytes, n)
-                rt.Speed.Add n
-
-                withInfo rt (fun info ->
-                    { info with
-                        Progress =
-                            { info.Progress with
-                                Downloaded = d
-                                BytesPerSecond = rt.Speed.BytesPerSecond } })
-
-                maybePub ()
-                // Let the buffer which reached the quota finish its disk write
-                // before canceling, so even a small quota can make progress.
-                if quota.Exhausted then this.PauseForQuota()
-
-            member _.SetDownloaded n =
-                let prev = Interlocked.Exchange(rt.Bytes, n)
-                let delta = n - prev
-                if delta > 0L then rt.Speed.Add delta
-
-                withInfo rt (fun info ->
-                    { info with
-                        Progress =
-                            { info.Progress with
-                                Downloaded = n
-                                BytesPerSecond =
-                                    if delta > 0L then
-                                        rt.Speed.BytesPerSecond
-                                    else
-                                        info.Progress.BytesPerSecond } })
-
-                maybePub ()
-                if quota.Exhausted then this.PauseForQuota()
-
+            member _.AddBytes n = progress ((+) n)
+            member _.SetDownloaded n = progress (fun _ -> n)
             member _.SetTotal n =
-                withInfo rt (fun info ->
-                    { info with Progress = { info.Progress with Total = Some n } })
-                maybePub ()
-
-            member _.SetFileName name =
-                withInfo rt (fun info -> { info with FileName = name })
-                maybePub ()
-
+                metadata (fun info -> { info with Progress = { info.Progress with Total = Some n } })
+            member _.SetFileName name = metadata (fun info -> { info with FileName = name })
             member _.SetSavePath path =
-                withInfo rt (fun info ->
-                    { info with
-                        SavePath = path
-                        FileName = Path.GetFileName path })
-                maybePub ()
+                metadata (fun info -> { info with SavePath = path; FileName = Path.GetFileName path })
 
             member _.SetRate n =
                 withInfo rt (fun info ->
@@ -196,7 +185,6 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
           StopAs = None
           Removed = false
           DeleteFile = false
-          Bytes = ref info.Progress.Downloaded
           Speed = Speedometer() }
 
     let sameUrl (left: string) (right: string) =
@@ -243,7 +231,6 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
             rt.Membership <- membership
         for rt, info in resetTasks do
             rt.Speed.Reset()
-            Interlocked.Exchange(rt.Bytes, 0L) |> ignore
             withInfo rt (fun _ -> info)
             emit (TaskUpdated info)
 
@@ -251,7 +238,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
         saveQueueChanges definition updates []
 
     let stopRun (rt: Runtime) state =
-        if not rt.Removed && state <> Queued then persist { rt.Info with State = state }
+        if not rt.Removed then persist { rt.Info with State = state }
         rt.StopAs <- Some state
         rt.Cts.CancelAsync() |> ignore
 
@@ -601,6 +588,7 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
                     let! digest = Security.Cryptography.SHA256.HashDataAsync(stream, context.Ct)
                     let actual = Convert.ToHexString digest
                     if not (String.Equals(actual, expected, StringComparison.OrdinalIgnoreCase)) then
+                        store.ClearHlsCheckpoint id
                         store.SaveChunks(id, [])
                         store.SaveHttpSource(id, None)
                         failure <- Some $"SHA-256 校验失败：预期 {expected}，实际 {actual}"
@@ -834,8 +822,10 @@ type DownloadManager(settings: EngineSettings, store: TaskStore, http: HttpClien
 
     member this.UpdateSettings(next: EngineSettings) =
         lock scheduler (fun () ->
-            current <- EngineSettings.clamp next
-            limiter.SetLimit current.SpeedLimitBytesPerSecond
+            let next = EngineSettings.clamp next
+            if current.SpeedLimitBytesPerSecond <> next.SpeedLimitBytesPerSecond then
+                applyRate next.SpeedLimitBytesPerSecond
+            current <- next
             this.TryStartQueued())
 
     member _.Dispose() =

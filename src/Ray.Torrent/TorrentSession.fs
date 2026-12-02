@@ -64,6 +64,13 @@ module TorrentDownload =
 
         engine
 
+    let setDownloadRate (engine: ClientEngine) (limit: int64 option) =
+        let rate = defaultArg limit 0L |> min (int64 Int32.MaxValue) |> int
+        if engine.Settings.MaximumDownloadRate <> rate then
+            let builder = EngineSettingsBuilder(engine.Settings)
+            builder.MaximumDownloadRate <- rate
+            engine.UpdateSettingsAsync(builder.ToSettings()).GetAwaiter().GetResult()
+
     let private sameTorrent (manager: TorrentManager) (url: string) =
         if url.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) then
             try

@@ -27,25 +27,30 @@ type DiskWriter(path: string, total: int64 option) =
                 preallocationSize = defaultArg total 0L
             )
 
+    let resize = obj ()
+    let mutable knownLength = RandomAccess.GetLength handle
+
+    let setLength length =
+        RandomAccess.SetLength(handle, length)
+        Volatile.Write(&knownLength, length)
+
     do
         match total with
-        | Some n when n >= 0L && RandomAccess.GetLength handle < n -> RandomAccess.SetLength(handle, n)
+        | Some n when n > knownLength -> setLength n
         | _ -> ()
 
     member _.Path = path
 
     member _.WriteAsync(offset: int64, data: ReadOnlyMemory<byte>, ct: CancellationToken) = task {
         if data.Length > 0 then
-            let needed = offset + int64 data.Length
-            let current = RandomAccess.GetLength handle
-
-            if needed > current then
-                RandomAccess.SetLength(handle, needed)
-
+            let needed = Checked.(+) offset (int64 data.Length)
+            if needed > Volatile.Read(&knownLength) then
+                lock resize (fun () ->
+                    if needed > knownLength then setLength needed)
             do! RandomAccess.WriteAsync(handle, data, offset, ct)
     }
 
-    member _.SetLength(length: int64) = RandomAccess.SetLength(handle, length)
+    member _.SetLength(length: int64) = lock resize (fun () -> setLength length)
 
     member _.Flush() = RandomAccess.FlushToDisk handle
 

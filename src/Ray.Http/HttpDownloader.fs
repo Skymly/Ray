@@ -20,7 +20,7 @@ module HttpDownload =
 
     let private bufferSize = 128 * 1024
 
-    let fetchBytes (transport: RequestTransport) (allowSensitive: bool) (limiter: BandwidthLimiter) (sink: ISessionSink) (uri: Uri) (ct: CancellationToken) = task {
+    let fetchBytes (transport: RequestTransport) (allowSensitive: bool) (limiter: BandwidthLimiter) (uri: Uri) (ct: CancellationToken) = task {
         let! result = transport.Get(uri, None, ct, allowSensitive = allowSensitive)
         use resp = result.Response
         DownloadResponse.ensureSuccess resp
@@ -39,7 +39,6 @@ module HttpDownload =
                 else
                     do! limiter.WaitAsync(n, ct)
                     ms.Write(buffer, 0, n)
-                    sink.AddBytes(int64 n)
 
             return ms.ToArray()
         finally

@@ -73,6 +73,10 @@ type TaskStore(dbPath: string) =
             );
             """
         exec """
+            CREATE TABLE IF NOT EXISTS hls_checkpoint (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                fingerprint TEXT NOT NULL, completed INTEGER NOT NULL, output_length INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS task_classification (
                 task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, category TEXT NOT NULL
@@ -215,6 +219,14 @@ type TaskStore(dbPath: string) =
             cmd.CommandText <- "SELECT result FROM task_scans WHERE task_id=$id"
             add cmd "$id" (TaskId.toString id)
             match cmd.ExecuteScalar() with :? string as value -> Some value | _ -> None)
+
+    member _.SaveRunningProgress(id: TaskId, downloaded: int64) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "UPDATE tasks SET downloaded=$bytes WHERE id=$id AND state='running' AND downloaded<>$bytes"
+            add cmd "$id" (TaskId.toString id)
+            add cmd "$bytes" downloaded
+            cmd.ExecuteNonQuery() |> ignore)
 
     member _.Upsert(info: TaskInfo) =
         lock sync (fun () -> upsert null info)
@@ -382,6 +394,36 @@ type TaskStore(dbPath: string) =
                 add cmd "$done" (if c.Completed then 1 else 0)
                 cmd.ExecuteNonQuery() |> ignore
             transaction.Commit())
+
+    member _.ClearHlsCheckpoint(id: TaskId) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "DELETE FROM hls_checkpoint WHERE task_id=$id"
+            add cmd "$id" (TaskId.toString id)
+            cmd.ExecuteNonQuery() |> ignore)
+
+    member _.LoadHlsCheckpoint(id: TaskId, fingerprint: string) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- "SELECT completed, output_length FROM hls_checkpoint WHERE task_id=$id AND fingerprint=$source"
+            add cmd "$id" (TaskId.toString id)
+            add cmd "$source" fingerprint
+            use reader = cmd.ExecuteReader()
+            if reader.Read() then Some(reader.GetInt32 0, reader.GetInt64 1) else None)
+
+    member _.SaveHlsCheckpoint(id: TaskId, fingerprint: string, completed: int, length: int64) =
+        lock sync (fun () ->
+            use cmd = conn.CreateCommand()
+            cmd.CommandText <- """
+                INSERT INTO hls_checkpoint(task_id,fingerprint,completed,output_length) VALUES($id,$source,$count,$length)
+                ON CONFLICT(task_id) DO UPDATE SET fingerprint=excluded.fingerprint,
+                    completed=excluded.completed, output_length=excluded.output_length
+                """
+            add cmd "$id" (TaskId.toString id)
+            add cmd "$source" fingerprint
+            add cmd "$count" completed
+            add cmd "$length" length
+            cmd.ExecuteNonQuery() |> ignore)
 
     member _.LoadHttpSource(id: TaskId) =
         lock sync (fun () ->
