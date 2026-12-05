@@ -56,8 +56,8 @@ module private ToolLayout =
 
 open ToolLayout
 
-type DownloadToolsWindow(manager: DownloadManager) as this =
-    inherit Window()
+type DownloadToolsView(manager: DownloadManager) as this =
+    inherit UserControl()
 
     let http = RequestTransport.CreateClient()
     let mutable cancellation: CancellationTokenSource option = None
@@ -76,12 +76,28 @@ type DownloadToolsWindow(manager: DownloadManager) as this =
     let openPage = button "打开离线页面" "secondary" "打开保存的本地页面"
     let status = text ""
     let results = StackPanel(Spacing = 2.)
-    let queues = manager.Queues()
-    let queue = ComboBox(ItemsSource = (queues |> List.map _.Name), SelectedIndex = 0)
+    let mutable queues = manager.Queues()
+    let queue = ComboBox(Name = "CrawlQueue", ItemsSource = (queues |> List.map _.Name), SelectedIndex = 0)
+    let mutable disposed = false
+    let refreshQueueChoices () =
+        if not disposed then
+            let current = manager.Queues()
+            let choicesOf items = items |> List.map (fun (q: DownloadQueue) -> q.Id, q.Name)
+            if choicesOf current <> choicesOf queues then
+                let selected = queues |> List.tryItem queue.SelectedIndex |> Option.map _.Id
+                queues <- current
+                queue.ItemsSource <- (queues |> List.map _.Name)
+                queue.SelectedIndex <- queues |> List.tryFindIndex (fun q -> Some q.Id = selected) |> Option.defaultValue 0
+    let queueSubscription =
+        manager.QueueChanged.Subscribe(fun () -> Avalonia.Threading.Dispatcher.UIThread.Post refreshQueueChoices)
     let choices = ResizeArray<CrawlItem * CheckBox>()
     let mutable selectedCount = 0
     let count = text ""
-    let tabs = TabControl(Margin = Thickness(16., 8., 16., 12.))
+    let crawlEmptyText = "输入起始地址并点击“开始抓取”，这里会列出可加入队列的文件与页面。"
+    let crawlEmpty = TextBlock(Name = "CrawlEmpty", Text = crawlEmptyText, Foreground = Theme.muted,
+                               TextWrapping = TextWrapping.Wrap, Margin = Thickness(0., 8.))
+    let selectionButtons = ResizeArray<Button>()
+    let tabs = TabControl(Name = "DownloadToolTabs", Padding = Thickness(0., 10., 0., 0.))
     let zipInput = textBox "ZipSource" "HTTP(S) 地址或本地 ZIP 文件路径" ""
     let previewZip = button "预览 ZIP" "primary" "读取压缩包目录"
     let zipStatus = text ""
@@ -98,9 +114,15 @@ type DownloadToolsWindow(manager: DownloadManager) as this =
     let selectionStatus () =
         count.Text <- $"已勾选 {selectedCount} / {choices.Count}"
         add.IsEnabled <- selectedCount > 0
+        for control in selectionButtons do
+            control.IsEnabled <- choices.Count > 0
+            control.IsVisible <- choices.Count > 0
 
     let select label predicate =
         let action = button label "small" label
+        action.IsEnabled <- choices.Count > 0
+        action.IsVisible <- choices.Count > 0
+        selectionButtons.Add action
         action.Click.Add(fun _ ->
             for item, checkbox in choices do
                 if checkbox.IsEnabled then checkbox.IsChecked <- Nullable(predicate item (checkbox.IsChecked.GetValueOrDefault())))
@@ -118,13 +140,15 @@ type DownloadToolsWindow(manager: DownloadManager) as this =
         columns "*,Auto" [editor; action]
 
     let pickFolder () = task {
-        let! chosen = this.StorageProvider.OpenFolderPickerAsync(FolderPickerOpenOptions(Title = "选择离线保存目录"))
+        let top = TopLevel.GetTopLevel this
+        let! chosen = top.StorageProvider.OpenFolderPickerAsync(FolderPickerOpenOptions(Title = "选择离线保存目录"))
         return chosen |> Seq.tryHead |> Option.bind (fun item -> Option.ofObj (item.TryGetLocalPath()))
     }
 
     let pickFile label pattern () = task {
         let kind = FilePickerFileType(label, Patterns = [|pattern|])
-        let! chosen = this.StorageProvider.OpenFilePickerAsync(FilePickerOpenOptions(Title = label, FileTypeFilter = [|kind; FilePickerFileTypes.All|]))
+        let top = TopLevel.GetTopLevel this
+        let! chosen = top.StorageProvider.OpenFilePickerAsync(FilePickerOpenOptions(Title = label, FileTypeFilter = [|kind; FilePickerFileTypes.All|]))
         return chosen |> Seq.tryHead |> Option.bind (fun item -> Option.ofObj (item.TryGetLocalPath()))
     }
 
@@ -133,30 +157,27 @@ type DownloadToolsWindow(manager: DownloadManager) as this =
         columns "*,110" [path; size]
 
     do
-        this.Title <- "Ray 下载工具"
-        this.Width <- 870.
-        this.Height <- 690.
-        this.MinWidth <- 680.
-        this.MinHeight <- 480.
-        this.WindowStartupLocation <- WindowStartupLocation.CenterOwner
+        tabs.Classes.Add("tools-tabs")
         this.Background <- Theme.canvas
         cancel.IsEnabled <- false
         openPage.IsEnabled <- false
         for feedback in [status; zipStatus; scannerStatus] do feedback.TextWrapping <- TextWrapping.Wrap
         selectionStatus ()
 
-        let crawlForm = card (stack 8. [
-            field "起始地址" startUrl startUrl
+        let alignedBottom (control: Control) =
+            control.VerticalAlignment <- VerticalAlignment.Bottom
+            control
+        let crawlForm = card (stack 7. [
+            columns "*,Auto" [field "起始地址" startUrl startUrl; alignedBottom (row [cancel; scan])]
             columns "*,*,2*,1.5*" [
                 field "抓取深度" depth depth
                 field "发现上限" limit limit
                 field "扩展名过滤" filter filter
                 field "目标队列" queue queue
             ]
-            field "离线保存目录" offline (browse "浏览" offline pickFolder status)
-            columns "*,Auto" [sameSite; row [cancel; scan]]
+            columns "*,Auto" [field "离线保存目录" offline (browse "浏览" offline pickFolder status)
+                              alignedBottom sameSite]
         ])
-        let resultBody = Grid(RowDefinitions = RowDefinitions.Parse("Auto,*,Auto"), RowSpacing = 6.)
         let resultHeader = columns "Auto,*,Auto" [
             heading "抓取结果"; count
             row [
@@ -166,16 +187,22 @@ type DownloadToolsWindow(manager: DownloadManager) as this =
                 select "仅选文件" (fun item _ -> not item.IsPage)
             ]
         ]
-        let resultList = scrolling results
+        let resultCard = card (stack 8. [
+            resultHeader
+            crawlEmpty
+            results
+        ])
+        let crawlScroll = scrolling (stack 10. [ crawlForm; resultCard ])
+        crawlScroll.Name <- "CrawlContent"
         let resultFooter = columns "*,Auto" [status; row [openPage; add]]
-        Grid.SetRow(resultList, 1)
-        Grid.SetRow(resultFooter, 2)
-        for child in [resultHeader :> Control; resultList; resultFooter] do resultBody.Children.Add child
-        let crawlPanel = Grid(RowDefinitions = RowDefinitions.Parse("Auto,*"), RowSpacing = 10.)
-        let resultCard = card resultBody
-        Grid.SetRow(resultCard, 1)
-        crawlPanel.Children.Add crawlForm
-        crawlPanel.Children.Add resultCard
+        let showResultFooter () = resultFooter.IsVisible <- not (String.IsNullOrWhiteSpace status.Text)
+        showResultFooter ()
+        status.PropertyChanged.Add(fun change ->
+            if change.Property = TextBlock.TextProperty then showResultFooter ())
+        let crawlPanel = Grid(RowDefinitions = RowDefinitions.Parse("*,Auto"), RowSpacing = 10.)
+        Grid.SetRow(resultFooter, 1)
+        crawlPanel.Children.Add crawlScroll
+        crawlPanel.Children.Add resultFooter
 
         let zipPanel = Grid(RowDefinitions = RowDefinitions.Parse("Auto,*"), RowSpacing = 10.)
         let zipForm = card (stack 8. [
@@ -219,7 +246,14 @@ type DownloadToolsWindow(manager: DownloadManager) as this =
             [ TabItem(Header = "站点抓取", Content = crawlPanel)
               TabItem(Header = "ZIP 预览", Content = zipPanel)
               TabItem(Header = "下载后扫描", Content = scrolling scannerPanel) ]
-        this.Content <- tabs
+        let header = StackPanel(Spacing = 4.)
+        header.Children.Add(TextBlock(Text = "下载工具", FontSize = 23., FontWeight = FontWeight.SemiBold))
+        header.Children.Add(TextBlock(Text = "站点抓取、ZIP 目录预览与下载后扫描。", FontSize = 12., Foreground = Theme.muted))
+        let root = Grid(RowDefinitions = RowDefinitions.Parse("Auto,*"), RowSpacing = 6.)
+        Grid.SetRow(tabs, 1)
+        root.Children.Add header
+        root.Children.Add tabs
+        this.Content <- root
         scan.Click.Add(fun _ ->
             let run () = task {
                 use cts = new CancellationTokenSource()
@@ -231,6 +265,7 @@ type DownloadToolsWindow(manager: DownloadManager) as this =
                 selectedCount <- 0
                 selectionStatus ()
                 results.Children.Clear()
+                crawlEmpty.IsVisible <- false
                 status.Text <- "正在发现链接…"
                 try
                     let integer label (value: string) =
@@ -271,6 +306,13 @@ type DownloadToolsWindow(manager: DownloadManager) as this =
                 with
                 | :? OperationCanceledException -> status.Text <- "已取消抓取"
                 | ex -> status.Text <- ex.Message
+                if choices.Count = 0 then
+                    crawlEmpty.Text <- "没有发现符合条件的链接。请调整起始地址、抓取深度或扩展名过滤后重试。"
+                    crawlEmpty.IsVisible <- true
+                else
+                    crawlEmpty.Text <- crawlEmptyText
+                    crawlEmpty.IsVisible <- false
+                selectionStatus ()
                 cancellation <- None
                 scan.IsEnabled <- true
                 cancel.IsEnabled <- false
@@ -325,7 +367,10 @@ type DownloadToolsWindow(manager: DownloadManager) as this =
                 previewZip.IsEnabled <- true
             }
             run () |> ignore)
-        this.Closed.Add(fun _ ->
+    interface IDisposable with
+        member _.Dispose() =
+            disposed <- true
+            queueSubscription.Dispose()
             cancellation |> Option.iter _.Cancel()
             zipCancellation |> Option.iter _.Cancel()
-            http.Dispose())
+            http.Dispose()

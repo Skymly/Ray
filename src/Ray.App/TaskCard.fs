@@ -4,7 +4,10 @@ open System
 open System.IO
 open Avalonia
 open Avalonia.Controls
+open Avalonia.Controls.Primitives
+open Avalonia.FuncUI
 open Avalonia.FuncUI.DSL
+open Avalonia.FuncUI.Types
 open Avalonia.Layout
 open Avalonia.Media
 open Ray.Core
@@ -19,32 +22,49 @@ let private stateColors = function
     | Paused -> Theme.amber, Theme.amberTint
     | Queued | Canceled -> Theme.muted, Theme.hover
 
-let private linkCursor = lazy (new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand))
-
 let private actions model dispatch (info: TaskInfo) (scan: ScanOutcome option) =
-    let action label tip msg = button "small" label tip msg dispatch
-    row 2. [
-        if model.PendingRemove = Some info.Id then
+    let icon name label tip geometry msg = iconButton name label tip geometry msg dispatch |> View.withKey name
+    let entry (label: string) msg =
+        MenuItem.create [
+            MenuItem.header label
+            MenuItem.onClick ((fun _ -> dispatch msg), SubPatchOptions.OnChangeOf (box msg))
+        ] |> View.withKey label
+    if model.PendingRemove = Some info.Id then
+        row 3. [
             caption "删除任务？"
-            action "仅列表" "移除任务并保留文件" (ConfirmRemove(info.Id, false))
+            button "small" "仅列表" "移除任务并保留文件" (ConfirmRemove(info.Id, false)) dispatch
             button "danger" "含文件" "移除任务并删除下载文件" (ConfirmRemove(info.Id, true)) dispatch
-            action "取消" "取消删除（Esc）" CancelRemove
-        else
-            if model.SelectedQueue.IsSome then
-                action "上移" "在此队列中上移" (MoveQueueTask(info.Id, -1))
-                action "下移" "在此队列中下移" (MoveQueueTask(info.Id, 1))
+            button "small" "取消" "取消删除（Esc）" CancelRemove dispatch
+        ] |> View.withKey "confirm-remove"
+    else
+        row 2. [
             match info.State with
-            | Running -> action "暂停" "暂停此下载" (Pause info.Id)
-            | Queued | Paused | Failed -> action "继续" "继续此下载" (Resume info.Id)
+            | Running -> icon "TaskRun" "暂停" "暂停此下载" Icons.pause (Pause info.Id)
+            | Queued | Paused | Failed -> icon "TaskRun" "继续" "继续此下载" Icons.play (Resume info.Id)
             | _ -> ()
             let safeToOpen = scan |> Option.forall (fun result -> result.Status <> "threat")
             if safeToOpen && (info.State = Completed || File.Exists info.SavePath || Directory.Exists info.SavePath) then
-                action "打开" "打开下载的文件" (OpenItem info.SavePath)
-            action (if model.DetailTask = Some info.Id then "收起" else "详情") "任务详情与文件校验" (ToggleDetail info.Id)
-            action "文件夹" "在文件资源管理器中显示" (RevealItem info.SavePath)
-            action "复制链接" "复制完整来源链接" (CopyUrl info.Url)
-            action "删除" "选择如何删除此任务" (AskRemove info.Id)
-    ]
+                icon "TaskOpen" "打开" "打开下载的文件" Icons.openFile (OpenItem info.SavePath)
+            icon "TaskDetails" (if model.DetailTask = Some info.Id then "收起" else "详情") "任务详情与文件校验" Icons.info (ToggleDetail info.Id)
+            icon "TaskFolder" "文件夹" "打开所在文件夹" Icons.folder (RevealItem info.SavePath)
+            icon "TaskDelete" "删除" "选择如何删除此任务" Icons.trash (AskRemove info.Id)
+            Button.create [
+                Button.name "TaskMore"
+                accessible "更多任务操作"
+                Button.tip "更多任务操作"
+                Button.classes [ "icon" ]
+                Button.content (Icons.view 15. Icons.more)
+                Button.flyout (MenuFlyout.create [
+                    PopupFlyoutBase.placement PlacementMode.BottomEdgeAlignedRight
+                    MenuFlyout.viewItems [
+                        entry "复制链接" (CopyUrl info.Url)
+                        if model.SelectedQueue.IsSome then
+                            entry "上移" (MoveQueueTask(info.Id, -1))
+                            entry "下移" (MoveQueueTask(info.Id, 1))
+                    ]
+                ])
+            ] |> View.withKey "TaskMore"
+        ] |> View.withKey "task-actions"
 
 let private notices (info: TaskInfo) (scan: ScanOutcome option) =
     let scanner =
@@ -127,6 +147,15 @@ let view model dispatch (info: TaskInfo) =
     let ink, fill = stateColors info.State
     let category = model.TaskCategories.TryFind info.Id
     let scan = model.ScanResults.TryFind info.Id
+    let scanBadge =
+        scan |> Option.bind (fun result ->
+            match result.Status with
+            | "passed" -> Some("扫描通过", Theme.green, Theme.greenTint)
+            | "pending" when info.State = Running -> Some("扫描中", Theme.blue, Theme.blueTint)
+            | "pending" -> Some("扫描未完成", Theme.amber, Theme.amberTint)
+            | "threat" -> Some("发现威胁", Theme.red, Theme.redTint)
+            | "failed" -> Some("扫描失败", Theme.red, Theme.redTint)
+            | _ -> None)
     let source =
         match Uri.TryCreate(info.Url, UriKind.Absolute) with
         | true, uri when uri.Scheme = "magnet" ->
@@ -160,7 +189,9 @@ let view model dispatch (info: TaskInfo) =
             ]
             row 7. [
                 match category with Some name -> pill name Theme.muted Theme.hover | None -> ()
-                if scan |> Option.exists (fun result -> result.Status = "passed") then pill "扫描通过" Theme.green Theme.greenTint
+                match scanBadge with
+                | Some(label, badgeInk, badgeFill) -> pill label badgeInk badgeFill
+                | None -> ()
                 pill (Format.state info.State) ink fill
                 TextBlock.create [
                     TextBlock.text $"%.0f{pct}%%"
@@ -188,19 +219,22 @@ let view model dispatch (info: TaskInfo) =
                     TextBlock.foreground Theme.muted
                     TextBlock.textTrimming TextTrimming.CharacterEllipsis
                 ]
-                TextBlock.create [
-                    TextBlock.text source
-                    TextBlock.tip source
-                    TextBlock.fontSize 11.
-                    TextBlock.foreground Theme.muted
-                    TextBlock.textTrimming TextTrimming.CharacterEllipsis
-                    TextBlock.cursor linkCursor.Value
-                    TextBlock.onTapped (fun _ -> dispatch (CopyUrl info.Url))
+                HyperlinkButton.create [
+                    HyperlinkButton.name "TaskSource"
+                    HyperlinkButton.classes [ "source-link" ]
+                    accessible "复制来源链接"
+                    HyperlinkButton.tip source
+                    HyperlinkButton.content (TextBlock.create [
+                        TextBlock.text source
+                        TextBlock.fontSize 11.
+                        TextBlock.textTrimming TextTrimming.CharacterEllipsis
+                    ])
+                    HyperlinkButton.onClick ((fun _ -> dispatch (CopyUrl info.Url)), SubPatchOptions.OnChangeOf (box info.Url))
                 ]
             ]
             actions model dispatch info scan
         ]
-        if model.DetailTask = Some info.Id then details model dispatch info source
+        if model.DetailTask = Some info.Id then details model dispatch info source |> View.withKey "task-details"
         for note in notices info scan do
             let warning = info.State = Paused || (scan |> Option.exists (fun s -> s.Status = "pending"))
             Border.create [

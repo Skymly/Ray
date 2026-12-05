@@ -19,6 +19,11 @@ COMMON = runpy.run_path(str(Path(__file__).with_name("Verify-Desktop.py")))
 ROOT, PAYLOAD = COMMON["ROOT"], COMMON["PAYLOAD"]
 EXECUTABLE = COMMON["EXECUTABLE"]
 wait_for = COMMON["wait_for"]
+click_id = COMMON["click_id"]
+show_tasks = COMMON["show_tasks"]
+show_tools = COMMON["show_tools"]
+set_value = COMMON["set_value"]
+toggle_control = COMMON["toggle_control"]
 RELEASE_MANUAL = threading.Event()
 ZIP_STREAM = io.BytesIO()
 with zipfile.ZipFile(ZIP_STREAM, "w", compression=zipfile.ZIP_STORED) as archive:
@@ -88,9 +93,10 @@ def main():
         window = app.window(title="Ray")
         window.wait("visible", timeout=30)
         url = window.child_window(auto_id="DownloadUrl", control_type="Edit")
-        window.child_window(title="设置", control_type="Button").invoke()
-        enabled = window.child_window(title="自动监测 Windows 剪贴板下载链接", control_type="CheckBox")
-        enabled.toggle()
+        click_id(window, "NavSettings")
+        toggle_control(window, "ClipboardEnabled")
+        window.child_window(title="保存设置", control_type="Button").invoke()
+        show_tasks(window)
         first = f"http://127.0.0.1:{server.server_port}/clipboard.bin"
         fixture_clipboards.add(first)
         set_clipboard(first)
@@ -107,10 +113,17 @@ def main():
         window.child_window(title="添加", control_type="Button").invoke()
         output = directory / "downloads" / "clipboard.bin"
         wait_for(lambda: output.exists() and output.read_bytes() == PAYLOAD)
-        window.child_window(title="复制链接", control_type="Button").invoke()
+        click_id(window, "TaskMore")
+        copy_link = window.child_window(title="复制链接", control_type="MenuItem")
+        copy_link.wait("visible", timeout=5)
+        copy_link.click_input()
         time.sleep(0.4)
         assert url.iface_value.CurrentValue == ""
-        enabled.toggle()
+        click_id(window, "NavSettings")
+        toggle_control(window, "ClipboardEnabled")
+        window.child_window(title="保存设置", control_type="Button").invoke()
+        show_tasks(window)
+        url = window.child_window(auto_id="DownloadUrl", control_type="Edit")
         disabled_url = first + "?disabled"
         fixture_clipboards.add(disabled_url)
         set_clipboard(disabled_url)
@@ -127,9 +140,12 @@ def main():
         wait_for(lambda: task_state("manual.bin") and task_state("manual.bin")[0] == "running")
         window.child_window(title="暂停", control_type="Button").invoke()
         wait_for(lambda: task_state("manual.bin")[0] == "paused")
-        window.child_window(auto_id="周期配额", control_type="Edit").iface_value.SetValue("0.0625")
-        window.child_window(auto_id="配额周期", control_type="Edit").iface_value.SetValue("0.5")
-        window.child_window(title="保存配额", control_type="Button").invoke()
+        click_id(window, "NavSettings")
+        set_value(window, "周期配额", "0.0625")
+        set_value(window, "配额周期", "0.5")
+        window.child_window(title="保存设置", control_type="Button").invoke()
+        show_tasks(window)
+        url = window.child_window(auto_id="DownloadUrl", control_type="Edit")
         url.iface_value.SetValue(f"http://127.0.0.1:{server.server_port}/quota.bin")
         window.child_window(title="添加", control_type="Button").invoke()
         wait_for(lambda: task_state("quota.bin") and task_state("quota.bin")[0] == "paused")
@@ -148,13 +164,10 @@ def main():
         assert task_state("manual.bin")[0] == "paused"
         assert (directory / "downloads/quota.bin").read_bytes() == PAYLOAD
         window.capture_as_image().save(str(directory / "quota-renewed.png"))
-        window.child_window(title="设置", control_type="Button").invoke()
-        window.child_window(auto_id="周期配额", control_type="Edit").iface_value.SetValue("")
-        window.child_window(title="保存配额", control_type="Button").invoke()
-        window.child_window(title="设置", control_type="Button").invoke()
-        window.child_window(title="下载工具", control_type="Button").invoke()
-        tools = window.child_window(title="Ray 下载工具", control_type="Window")
-        tools.wait("visible", timeout=20)
+        click_id(window, "NavSettings")
+        set_value(window, "周期配额", "")
+        window.child_window(title="保存设置", control_type="Button").invoke()
+        tools = show_tools(window)
         tools.child_window(title="ZIP 预览", control_type="TabItem").select()
         zip_source = tools.child_window(auto_id="ZipSource", control_type="Edit")
         zip_source.iface_value.SetValue(f"http://127.0.0.1:{server.server_port}/sample.zip")
@@ -173,11 +186,9 @@ def main():
         tools.child_window(title="预览 ZIP", control_type="Button").invoke()
         wait_for(lambda: any("缺少目录结束记录" in c.window_text() for c in tools.descendants(control_type="Text")))
         tools.capture_as_image().save(str(directory / "zip-invalid.png"))
-        tools.close()
+        show_tasks(window)
         for mode, expected, label in [("clean", "passed", "扫描通过"), ("threat", "threat", "发现威胁"), ("error", "failed", "扫描器执行失败")]:
-            window.child_window(title="下载工具", control_type="Button").invoke()
-            tools = window.child_window(title="Ray 下载工具", control_type="Window")
-            tools.wait("visible", timeout=20)
+            tools = show_tools(window)
             tools.child_window(title="下载后扫描", control_type="TabItem").select()
             checkbox = tools.child_window(title="下载完成后调用本地扫描器", control_type="CheckBox")
             if checkbox.get_toggle_state() == 0:
@@ -188,7 +199,7 @@ def main():
             tools.child_window(auto_id="ScannerArguments", control_type="Edit").iface_value.SetValue("\n".join(arguments))
             tools.child_window(title="保存扫描器设置", control_type="Button").invoke()
             wait_for(lambda: any("扫描器设置已保存" in c.window_text() for c in tools.descendants(control_type="Text")))
-            tools.close()
+            show_tasks(window)
             name = f"scan-{mode}.bin"
             window.child_window(auto_id="DownloadUrl", control_type="Edit").iface_value.SetValue(f"http://127.0.0.1:{server.server_port}/{name}")
             window.child_window(title="添加", control_type="Button").invoke()

@@ -2,6 +2,7 @@ namespace Ray.App
 
 open System
 open Avalonia
+open Avalonia.Controls
 open Avalonia.Markup.Xaml.Styling
 open Avalonia.Media
 open Avalonia.Media.Immutable
@@ -15,17 +16,20 @@ module Theme =
         colors.Add(ink, ink.Color, Color.Parse light)
         ink
 
-    let canvas = token "#111318" "#EFF3F8"
-    let surface = token "#191D26" "#FFFFFF"
-    let input = token "#141820" "#FAFCFE"
-    let hover = token "#242B38" "#DFE8F3"
-    let line = token "#303746" "#B9C6D6"
-    let text = token "#ECF1F9" "#152337"
-    let muted = token "#A4B1C5" "#465872"
-    let accent = token "#3B82F6" "#215DB3"
-    let onAccent = token "#081423" "#FFFFFF"
-    let blue = token "#83B6FF" "#174F9E"
-    let blueTint = token "#1D3352" "#DCEBFF"
+    let chromeHeight = 42.
+    let canvas = token "#10151F" "#F2F5FA"
+    let sidebar = token "#151D2A" "#E9EFF7"
+    let surface = token "#1A2332" "#FFFFFF"
+    let input = token "#141C29" "#F7F9FC"
+    let hover = token "#263347" "#E3EBF6"
+    let line = token "#18FFFFFF" "#14000000"
+    let inputLine = token "#24FFFFFF" "#22000000"
+    let text = token "#F0F5FC" "#16243A"
+    let muted = token "#ADBDCF" "#455973"
+    let accent = token "#3B82F6" "#3B82F6"
+    let onAccent = token "#FFFFFF" "#FFFFFF"
+    let blue = token "#93C3FF" "#164B9A"
+    let blueTint = token "#233A5A" "#DCEAFF"
     let dropTint = token "#DE172942" "#E7DCEBFF"
     let green = token "#61DEB3" "#11674F"
     let greenTint = token "#17392F" "#D9F4E9"
@@ -34,7 +38,8 @@ module Theme =
     let red = token "#FF9393" "#A42E3C"
     let redTint = token "#43292F" "#FCE4E7"
     let mono = FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI")
-    let font = FontFamily("fonts:Inter#Inter, Microsoft YaHei UI, Segoe UI")
+    let font = FontFamily("Microsoft YaHei UI, Segoe UI, sans-serif")
+    let brandFont = FontFamily("Bahnschrift, Segoe UI")
 
     let mode value =
         match value with
@@ -54,7 +59,7 @@ module Theme =
         fluent.Palettes[ThemeVariant.Dark] <-
             ColorPaletteResources(Accent = accent.Color, RegionColor = canvas.Color)
         fluent.Palettes[ThemeVariant.Light] <-
-            ColorPaletteResources(Accent = Color.Parse "#215DB3", RegionColor = Color.Parse "#EFF3F8")
+            ColorPaletteResources(Accent = accent.Color, RegionColor = Color.Parse "#F2F5FA")
         let refresh () =
             let light = app.ActualThemeVariant = ThemeVariant.Light
             for ink, darkColor, lightColor in colors do ink.Color <- if light then lightColor else darkColor
@@ -63,8 +68,8 @@ module Theme =
         refresh ()
         app.Styles.Add fluent
         for key, value in
-            [ "RayCanvas", canvas; "RaySurface", surface; "RayInput", input
-              "RayHover", hover; "RayLine", line; "RayText", text; "RayMuted", muted
+            [ "RayCanvas", canvas; "RaySidebar", sidebar; "RaySurface", surface; "RayInput", input
+              "RayHover", hover; "RayLine", line; "RayInputLine", inputLine; "RayText", text; "RayMuted", muted
               "RayOnAccent", onAccent; "RayAccent", accent; "RayBlue", blue; "RayBlueTint", blueTint
               "RayRed", red; "RayRedTint", redTint
               "TextControlBackgroundFocused", input; "TextControlBorderBrushFocused", accent
@@ -73,5 +78,10 @@ module Theme =
         app.Resources["ControlCornerRadius"] <- CornerRadius 6.
         app.Resources["TextControlPlaceholderOpacity"] <- 0.9
         app.Resources["ContentControlThemeFontFamily"] <- font
+        let lightControls = ResourceDictionary()
+        let offKnob = ImmutableSolidColorBrush(Color.Parse "#64748B")
+        for key in ["ToggleSwitchKnobFillOff"; "ToggleSwitchKnobFillOffPointerOver"; "ToggleSwitchKnobFillOffPressed"] do
+            lightControls[key] <- offKnob
+        app.Resources.ThemeDictionaries[ThemeVariant.Light] <- lightControls
         let source = Uri("avares://Ray.App/Controls.axaml")
         app.Styles.Add(StyleInclude(source, Source = source))

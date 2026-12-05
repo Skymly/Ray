@@ -10,6 +10,7 @@ open Avalonia.Input
 open Avalonia.Input.Platform
 open Avalonia.Platform.Storage
 open Avalonia.Interactivity
+open Avalonia.Styling
 open Avalonia.VisualTree
 open global.Elmish
 open Ray.Core
@@ -22,7 +23,6 @@ type MainWindow(manager: DownloadManager, saveSettings: EngineSettings -> unit) 
     inherit HostWindow()
 
     let interaction = Event<Workspace.Msg>()
-    let mutable tools: DownloadToolsWindow option = None
     let mutable hovering = false
 
     let showDropHint value =
@@ -157,24 +157,30 @@ type MainWindow(manager: DownloadManager, saveSettings: EngineSettings -> unit) 
         base.Height <- 740.
         base.MinWidth <- 840.
         base.MinHeight <- 520.
-        let mutable compact = false
-        this.SizeChanged.Add(fun e ->
-            let next = e.NewSize.Width < 960.
-            if compact <> next then
-                compact <- next
-                interaction.Trigger(Workspace.SetCompactComposer next))
+        base.ExtendClientAreaToDecorationsHint <- true
+        base.ExtendClientAreaTitleBarHeightHint <- Theme.chromeHeight
+        base.WindowDecorations <- WindowDecorations.Full
+        base.WindowDecorationsTheme <- Application.Current.FindResource("RayWindowDecorations") :?> ControlTheme
+        use icon = Platform.AssetLoader.Open(Uri("avares://Ray.App/Assets/ray.png"))
+        base.Icon <- WindowIcon icon
+        this.AddHandler(
+            InputElement.KeyDownEvent,
+            EventHandler<KeyEventArgs>(fun _ e ->
+                if e.Key = Key.L && e.KeyModifiers = KeyModifiers.Control then
+                    interaction.Trigger(Workspace.Navigate Workspace.TaskList)
+                    Avalonia.Threading.Dispatcher.UIThread.Post((fun () ->
+                        this.GetVisualDescendants()
+                        |> Seq.tryPick (function :? TextBox as box when box.Name = "DownloadUrl" -> Some box | _ -> None)
+                        |> Option.iter (fun box -> box.Focus() |> ignore; box.SelectAll())), Avalonia.Threading.DispatcherPriority.Background)
+                    e.Handled <- true),
+            RoutingStrategies.Tunnel)
         this.AddHandler(
             InputElement.KeyDownEvent,
             EventHandler<KeyEventArgs>(fun _ e ->
                 if e.Key = Key.Escape then
                     interaction.Trigger Workspace.Dismiss
-                    e.Handled <- true
-                elif e.Key = Key.L && e.KeyModifiers = KeyModifiers.Control then
-                    this.GetVisualDescendants()
-                    |> Seq.tryPick (function :? TextBox as box when box.Name = "DownloadUrl" -> Some box | _ -> None)
-                    |> Option.iter (fun box -> box.Focus() |> ignore; box.SelectAll())
                     e.Handled <- true),
-            RoutingStrategies.Tunnel)
+            RoutingStrategies.Bubble)
 
         DragDrop.SetAllowDrop(this, true)
 
@@ -203,21 +209,13 @@ type MainWindow(manager: DownloadManager, saveSettings: EngineSettings -> unit) 
               OpenPath = Shell.openPath
               RevealPath = Shell.reveal
               CopyText = copyText
-              OpenTools = fun () ->
-                  match tools with
-                  | Some window -> window.Activate()
-                  | None ->
-                      let window = DownloadToolsWindow manager
-                      tools <- Some window
-                      window.Closed.Add(fun _ ->
-                          tools <- None
-                          interaction.Trigger Workspace.ToolsClosed)
-                      window.Show this
               ClipboardChanged = clipboard.Changed
               SetClipboardEnabled = clipboard.SetEnabled
               SaveSettings = saveSettings }
 
-        Program.mkProgram (Workspace.init services) (Workspace.update services) Main.view
+        let tools = new DownloadToolsView(manager)
+        this.Closed.Add(fun _ -> (tools :> IDisposable).Dispose())
+        Program.mkProgram (Workspace.init services) (Workspace.update services) (Main.view tools)
         |> Program.withHost this
         |> Program.withSubscription (fun model ->
             (["window"], fun dispatch -> interaction.Publish.Subscribe dispatch) :: Workspace.subscribe services model)

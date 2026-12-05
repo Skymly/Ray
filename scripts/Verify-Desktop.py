@@ -84,6 +84,47 @@ def wait_for(predicate, seconds=15):
     raise AssertionError("Desktop acceptance timed out")
 
 
+def click_id(window, name):
+    control = window.child_window(auto_id=name, control_type="Button")
+    control.wait("visible", timeout=10)
+    control.invoke()
+
+
+def show_tasks(window):
+    click_id(window, "ViewAll")
+    window.child_window(auto_id="DownloadUrl", control_type="Edit").wait("visible", timeout=10)
+
+
+def show_tools(window):
+    click_id(window, "NavTools")
+    host = window.child_window(auto_id="DownloadToolTabs")
+    host.wait("visible", timeout=10)
+    assert not window.child_window(title="Ray 下载工具", control_type="Window").exists(timeout=0.2)
+    return window
+
+
+def toggle_control(window, name):
+    control = window.child_window(auto_id=name)
+    control.wait("visible", timeout=10)
+    wrapper = control.wrapper_object()
+    try:
+        wrapper.toggle()
+    except Exception:
+        wrapper.invoke()
+
+
+def set_control_value(control, value):
+    if hasattr(control, "wait"):
+        control.wait("visible", timeout=10)
+    control.iface_value.SetValue(value)
+    wait_for(lambda: control.iface_value.CurrentValue.replace("\r", "") == value.replace("\r", ""))
+
+
+def set_value(window, name, value):
+    control = window.child_window(auto_id=name, control_type="Edit")
+    set_control_value(control, value)
+
+
 def main():
     directory = ROOT / "artifacts" / "acceptance" / uuid.uuid4().hex
     directory.mkdir(parents=True)
@@ -121,12 +162,10 @@ def main():
         app = Application(backend="uia").connect(process=process.pid, timeout=20)
         window = app.window(title="Ray")
         window.wait("visible", timeout=20)
-        window.child_window(title="请求参数", control_type="Button").invoke()
+        click_id(window, "ComposerOptions")
+        click_id(window, "RequestOptions")
         def edit(name, text):
-            control = window.child_window(auto_id=name, control_type="Edit")
-            control.wait("visible", timeout=15)
-            control.iface_value.SetValue(text)
-            wait_for(lambda: control.iface_value.CurrentValue == text)
+            set_value(window, name, text)
             time.sleep(0.1)
         edit("DownloadUrl", f"http://127.0.0.1:{server.server_port}/failed.bin")
         edit("ExpectedSha256", "0" * 64)
@@ -142,15 +181,21 @@ def main():
         wait_for(lambda: any("完成" in c.window_text()
                              for c in window.descendants(control_type="Text")))
         window.capture_as_image().save(str(directory / "sha256-passed.png"))
+        expected_hash = window.child_window(auto_id="ExpectedSha256", control_type="Edit")
+        wait_for(lambda: expected_hash.iface_value.CurrentValue == "")
         edit("DownloadUrl", f"http://127.0.0.1:{server.server_port}/slow.bin")
         window.child_window(title="添加", control_type="Button").invoke()
         output = directory / "downloads" / "slow.bin"
         wait_for(lambda: SPLIT.is_set() and output.exists() and output.read_bytes() == SLOW_PAYLOAD)
         window.capture_as_image().save(str(directory / "dynamic-split.png"))
-        window.child_window(title="分类规则", control_type="Button").invoke()
+        click_id(window, "NavCategories")
         classified = directory / "documents"
-        edit("CategoryRules", f"文档|.pdf|{classified}")
+        names = [c for c in window.descendants(control_type="Edit") if c.element_info.automation_id == "CategoryName"]
+        directories = [c for c in window.descendants(control_type="Edit") if c.element_info.automation_id == "CategoryDirectory"]
+        document_index = next(index for index, control in enumerate(names) if control.iface_value.CurrentValue == "文档")
+        set_control_value(directories[document_index], str(classified))
         window.child_window(title="保存分类规则", control_type="Button").invoke()
+        show_tasks(window)
         edit("DownloadUrl", f"http://127.0.0.1:{server.server_port}/report.pdf")
         window.child_window(title="添加", control_type="Button").invoke()
         output = classified / "report.pdf"
@@ -168,13 +213,11 @@ def main():
         window.child_window(title="设为默认", control_type="Button").invoke()
         wait_for(lambda: json.loads((directory / "settings.json").read_text(encoding="utf-8"))["SaveDirectory"] == str(once))
         window.capture_as_image().save(str(directory / "save-options.png"))
-        window.child_window(title="下载工具", control_type="Button").invoke()
-        tools = window.child_window(title="Ray 下载工具", control_type="Window")
-        tools.wait("visible", timeout=20)
-        tools.child_window(auto_id="CrawlUrl", control_type="Edit").iface_value.SetValue(f"http://127.0.0.1:{server.server_port}/site/index")
-        tools.child_window(auto_id="CrawlFilter", control_type="Edit").iface_value.SetValue(".pdf")
+        tools = show_tools(window)
+        set_value(tools, "CrawlUrl", f"http://127.0.0.1:{server.server_port}/site/index")
+        set_value(tools, "CrawlFilter", ".pdf")
         offline = directory / "offline"
-        tools.child_window(auto_id="OfflineDirectory", control_type="Edit").iface_value.SetValue(str(offline))
+        set_value(tools, "OfflineDirectory", str(offline))
         tools.child_window(title="开始抓取", control_type="Button").invoke()
         wait_for(lambda: any("发现 3 项" in c.window_text() for c in tools.descendants(control_type="Text")))
         tools.capture_as_image().save(str(directory / "crawler.png"))
@@ -183,7 +226,7 @@ def main():
         tools.child_window(title="打开离线页面", control_type="Button").invoke()
         wait_for(lambda: any("Ray offline fixture" in w.window_text() for w in Desktop(backend="uia").windows()), seconds=30)
         assert (offline / "index.html").exists()
-        tools.close()
+        show_tasks(window)
         ftp_port = ftp.socket.getsockname()[1]
         edit("DownloadUrl", f"ftp://desktop:desktop-test-pass@127.0.0.1:{ftp_port}/ftp.bin")
         window.child_window(title="添加", control_type="Button").invoke()

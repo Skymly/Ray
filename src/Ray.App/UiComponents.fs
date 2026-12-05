@@ -1,8 +1,10 @@
 module Ray.App.UiComponents
 
 open Avalonia
+open Avalonia.Automation
 open Avalonia.Controls
 open Avalonia.FuncUI
+open Avalonia.FuncUI.Builder
 open Avalonia.FuncUI.DSL
 open Avalonia.FuncUI.Types
 open Avalonia.Layout
@@ -88,4 +90,45 @@ let edit name placeholder (value: string) changed =
         TextBox.tip placeholder
         TextBox.text value
         TextBox.onTextChanged changed
+    ]
+
+let accessible<'t when 't :> StyledElement> (name: string) : IAttr<'t> =
+    AttrBuilder<'t>.CreateProperty<string>(
+        "AutomationProperties.Name", name,
+        ValueSome(fun control -> AutomationProperties.GetName control),
+        ValueSome(fun (control, value) -> AutomationProperties.SetName(control, value)), ValueNone)
+
+let iconButton name (label: string) (tip: string) geometry msg dispatch =
+    Button.create [
+        Button.name name
+        Button.classes ["icon"]
+        accessible label
+        Button.tip tip
+        Button.content (Icons.view 15. geometry)
+        Button.onClick ((fun _ -> dispatch msg), SubPatchOptions.OnChangeOf (box msg))
+    ]
+
+let dot (ink: IBrush) =
+    Border.create [
+        Border.width 7.
+        Border.height 7.
+        Border.cornerRadius 4.
+        Border.background ink
+        Border.verticalAlignment VerticalAlignment.Center
+    ]
+
+let scroll name (body: IView) =
+    ScrollViewer.create [
+        if name <> "" then ScrollViewer.name name
+        ScrollViewer.horizontalScrollBarVisibility Primitives.ScrollBarVisibility.Disabled
+        ScrollViewer.content body
+    ]
+
+let pageTitle text =
+    TextBlock.create [
+        TextBlock.text text
+        TextBlock.fontSize 23.
+        TextBlock.fontWeight FontWeight.SemiBold
+        TextBlock.textTrimming TextTrimming.CharacterEllipsis
+        TextBlock.tip text
     ]

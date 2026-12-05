@@ -15,13 +15,18 @@ module Workspace =
         | Active
         | Done
 
-    type Panel =
+    type Page =
+        | TaskList
+        | Tools
         | Settings
-        | Request
-        | RefreshSource of TaskId
-        | Queues
         | Categories
         | Batch
+        | NewQueue
+        | RefreshSource of TaskId
+
+    type QueueSection =
+        | Schedule
+        | Manage
 
     type Draft =
         { Url: string
@@ -54,6 +59,20 @@ module Workspace =
         | ProxyUsername
         | ProxyPassword
 
+    type SettingsDraft =
+        { ThemeMode: string
+          CloseToTray: bool
+          ClipboardEnabled: bool
+          ConnText: string
+          ConcurrentText: string
+          LimitText: string
+          QuotaLimitText: string
+          QuotaPeriodText: string }
+
+    type CategoryRuleField = RuleName | RuleExtensions | RuleDirectory
+
+    type CategoryRuleDraft = { Id: Guid; Rule: FileCategory }
+
     type Services =
         { Manager: DownloadManager
           PickFolder: unit -> Threading.Tasks.Task<string option>
@@ -62,7 +81,6 @@ module Workspace =
           OpenPath: string -> unit
           RevealPath: string -> unit
           CopyText: string -> unit
-          OpenTools: unit -> unit
           ClipboardChanged: IEvent<string>
           SetClipboardEnabled: bool -> unit
           SaveSettings: EngineSettings -> unit }
@@ -73,11 +91,8 @@ module Workspace =
           FileName: string
           Drafts: Draft list
           BatchAddOnly: bool
-          ThemeMode: string
-          CloseToTray: bool
+          SettingsDraft: SettingsDraft
           ClipboardEnabled: bool
-          QuotaLimitText: string
-          QuotaPeriodText: string
           Quota: QuotaSnapshot
           Tasks: TaskInfo list
           Status: string option
@@ -86,14 +101,14 @@ module Workspace =
           SpeedSamples: int64 list
           Search: string
           Dragging: bool
-          CompactComposer: bool
-          ToolsOpen: bool
           AppliedLimit: int64 option
           Filter: TaskFilter
-          OpenPanel: Panel option
-          ConnText: string
-          ConcurrentText: string
-          LimitText: string
+          Page: Page
+          MoreOptions: bool
+          RequestOptions: bool
+          QueueSection: QueueSection option
+          TargetQueue: Guid option
+          BatchQueue: Guid option
           PendingRemove: TaskId option
           StatusError: bool
           RequestContext: RequestContext
@@ -109,7 +124,7 @@ module Workspace =
           ExpectedSha256: string
           Categories: FileCategory list
           Category: string option
-          CategoryRulesText: string
+          CategoryRules: CategoryRuleDraft list
           TaskCategories: Map<TaskId, string>
           ScanResults: Map<TaskId, ScanOutcome>
           Queues: DownloadQueue list
@@ -130,7 +145,6 @@ module Workspace =
         | SetClipboardEnabled of bool
         | SetQuotaLimit of string
         | SetQuotaPeriod of string
-        | SaveQuota
         | SetSaveDir of string
         | SetFileName of string
         | MakeDefaultDirectory
@@ -140,8 +154,12 @@ module Workspace =
         | CancelBatch
         | SetExpectedSha256 of string
         | SelectCategory of int
-        | SetCategoryRules of string
         | SaveCategories
+        | AddCategoryRule
+        | EditCategoryRule of Guid * CategoryRuleField * string
+        | RemoveCategoryRule of Guid
+        | PickCategoryRuleDirectory of Guid
+        | CategoryRuleDirectoryPicked of Guid * string option
         | Add of addOnly: bool
         | ToggleDetail of TaskId
         | SetDetailExpected of string
@@ -187,11 +205,14 @@ module Workspace =
         | ShowSettings
         | SetSearch of string
         | DragChanged of bool
-        | SetCompactComposer of bool
-        | ToolsClosed
         | Dismiss
         | SetFilter of TaskFilter
-        | TogglePanel of Panel
+        | Navigate of Page
+        | SelectQueue of Guid
+        | ToggleMoreOptions
+        | ToggleRequestOptions
+        | ToggleQueueSection of QueueSection
+        | ToggleClipboard
         | SetConnText of string
         | SetConcurrentText of string
         | SetLimitText of string
@@ -218,6 +239,33 @@ module Workspace =
         match settings.SpeedLimitBytesPerSecond with
         | Some n when n > 0L -> string (n / 1024L)
         | _ -> ""
+
+    let private quotaLimitText (quota: QuotaSnapshot) =
+        if quota.LimitBytes > 0L then (decimal quota.LimitBytes / 1048576M).ToString(CultureInfo.InvariantCulture) else ""
+
+    let private quotaPeriodText (quota: QuotaSnapshot) =
+        (decimal quota.PeriodSeconds / 60M).ToString(CultureInfo.InvariantCulture)
+
+    let private settingsDraft (manager: DownloadManager) (settings: EngineSettings) (quota: QuotaSnapshot) : SettingsDraft =
+        { ThemeMode = Theme.mode (manager.ReadPreference "theme")
+          CloseToTray = manager.ReadPreference "tray.close" = Some "true"
+          ClipboardEnabled = manager.ReadPreference "clipboard.enabled" = Some "true"
+          ConnText = string settings.ConnectionsPerTask
+          ConcurrentText = string settings.MaxConcurrentTasks
+          LimitText = limitText settings
+          QuotaLimitText = quotaLimitText quota
+          QuotaPeriodText = quotaPeriodText quota }
+
+    let private categoryDraft rule : CategoryRuleDraft = { Id = Guid.NewGuid(); Rule = rule }
+
+    let private editCategoryRule id field text (rules: CategoryRuleDraft list) =
+        rules |> List.map (fun draft ->
+            if draft.Id <> id then draft
+            else
+                match field with
+                | RuleName -> { draft with Rule = { draft.Rule with Name = text } }
+                | RuleExtensions -> { draft with Rule = { draft.Rule with Extensions = text } }
+                | RuleDirectory -> { draft with Rule = { draft.Rule with Directory = text } })
 
     let private flash (text: string) : Model * Cmd<Msg> -> Model * Cmd<Msg> =
         fun (model, cmd) ->
@@ -247,7 +295,7 @@ module Workspace =
 
             for url in urls do
                 try
-                    manager.Add(url, model.SaveDir, ?queueId = model.SelectedQueue, addOnly = addOnly, requestContext = context,
+                    manager.Add(url, model.SaveDir, ?queueId = model.TargetQueue, addOnly = addOnly, requestContext = context,
                                 expectedSha256 = model.ExpectedSha256, ?category = model.Category, fileName = model.FileName)
                     |> ignore
                     added <- added + 1
@@ -305,17 +353,30 @@ module Workspace =
         | _, Error error, _
         | _, _, Error error -> Error error
 
+    let targetQueues (queues: DownloadQueue list) =
+        queues |> List.filter (fun q -> q.Id <> DownloadQueue.DefaultId)
+
     let private refreshQueues (manager: DownloadManager) (model: Model) =
+        let queues = manager.Queues()
+        let retain id =
+            id |> Option.filter (fun selected -> queues |> List.exists (fun q -> q.Id = selected))
+        let selectedQueue = retain model.SelectedQueue
         { model with
-            Queues = manager.Queues()
+            Queues = queues
             Quota = manager.Quota
+            SelectedQueue = selectedQueue
+            TargetQueue = retain model.TargetQueue
+            BatchQueue = retain model.BatchQueue
             QueueOrder =
-                model.SelectedQueue
+                selectedQueue
                 |> Option.map (fun id -> manager.QueueTasks(id) |> List.map (fun item -> item.Id))
                 |> Option.defaultValue [] }
 
     let init (services: Services) () : Model * Cmd<Msg> =
         let settings = services.Manager.Settings
+        let quota = services.Manager.Quota
+        let categories = services.Manager.Categories()
+        let draft = settingsDraft services.Manager settings quota
         let tasks = services.Manager.Snapshot()
         let paused = tasks |> List.filter (fun t -> t.State = Paused) |> List.length
 
@@ -324,12 +385,9 @@ module Workspace =
           FileName = ""
           Drafts = []
           BatchAddOnly = false
-          ThemeMode = Theme.mode (services.Manager.ReadPreference "theme")
-          CloseToTray = services.Manager.ReadPreference "tray.close" = Some "true"
-          ClipboardEnabled = services.Manager.ReadPreference "clipboard.enabled" = Some "true"
-          QuotaLimitText = if services.Manager.Quota.LimitBytes > 0L then (decimal services.Manager.Quota.LimitBytes / 1048576M).ToString(CultureInfo.InvariantCulture) else ""
-          QuotaPeriodText = (decimal services.Manager.Quota.PeriodSeconds / 60M).ToString(CultureInfo.InvariantCulture)
-          Quota = services.Manager.Quota
+          SettingsDraft = draft
+          ClipboardEnabled = draft.ClipboardEnabled
+          Quota = quota
           Tasks = tasks
           Status = if paused > 0 then Some $"已恢复 {tasks.Length} 个任务，其中 {paused} 个已暂停" else None
           SortIndex = 0
@@ -337,14 +395,14 @@ module Workspace =
           SpeedSamples = []
           Search = ""
           Dragging = false
-          CompactComposer = false
-          ToolsOpen = false
           AppliedLimit = settings.SpeedLimitBytesPerSecond
           Filter = All
-          OpenPanel = None
-          ConnText = string settings.ConnectionsPerTask
-          ConcurrentText = string settings.MaxConcurrentTasks
-          LimitText = limitText settings
+          Page = TaskList
+          MoreOptions = false
+          RequestOptions = false
+          QueueSection = None
+          TargetQueue = None
+          BatchQueue = None
           PendingRemove = None
           StatusError = false
           RequestContext = RequestContext.empty
@@ -358,9 +416,9 @@ module Workspace =
           ReplacementUrl = ""
           ReplacementContext = None
           ExpectedSha256 = ""
-          Categories = services.Manager.Categories()
+          Categories = categories
           Category = None
-          CategoryRulesText = Classification.format (services.Manager.Categories())
+          CategoryRules = List.map categoryDraft categories
           TaskCategories = tasks |> List.choose (fun info -> services.Manager.CategoryOf info.Id |> Option.map (fun name -> info.Id, name)) |> Map.ofList
           ScanResults = tasks |> List.choose (fun info -> services.Manager.ScanOf info.Id |> Option.map (fun result -> info.Id, result)) |> Map.ofList
           Queues = services.Manager.Queues()
@@ -394,16 +452,22 @@ module Workspace =
 
         let userError text current = { current with Status = Some text; StatusError = true }, Cmd.none
 
+        let editSettings change = { model with SettingsDraft = change model.SettingsDraft }, Cmd.none
+
         let addItems text addOnly context =
             let urls = Links.sources text
             match RequestContext.validate context with
             | Error message -> userError message model
             | Ok valid when urls.Length > 1 && valid = RequestContext.empty ->
-                { model with
-                    Drafts = urls |> Array.toList |> List.map (fun url ->
-                        { Url = url; FileName = ""; Directory = model.SaveDir; Sha256 = ""; Category = model.Category })
-                    BatchAddOnly = addOnly
-                    OpenPanel = Some Batch }, Cmd.none
+                if not model.Drafts.IsEmpty then
+                    userError "请先确认或取消现有的批量任务" { model with Page = Batch }
+                else
+                    { model with
+                        Drafts = urls |> Array.toList |> List.map (fun url ->
+                            { Url = url; FileName = ""; Directory = model.SaveDir; Sha256 = ""; Category = model.Category })
+                        BatchAddOnly = addOnly
+                        BatchQueue = model.TargetQueue
+                        Page = Batch }, Cmd.none
             | Ok valid ->
                 match addUrls manager model addOnly valid text with
                 | Error message -> userError message model
@@ -420,37 +484,21 @@ module Workspace =
             | _ -> userError "无法更新队列，请检查计划和当前队列状态" current
 
         match msg with
-        | OpenTools ->
-            services.OpenTools()
-            { model with ToolsOpen = true }, Cmd.none
-        | ToolsClosed -> { model with ToolsOpen = false }, Cmd.none
+        | OpenTools -> { model with Page = Tools }, Cmd.none
         | DragChanged hovering -> { model with Dragging = hovering }, Cmd.none
-        | SetCompactComposer compact -> { model with CompactComposer = compact }, Cmd.none
         | SelectTheme index when index >= 0 && index < 3 ->
-            let choice = [|"dark"; "light"; "system"|][index]
-            if choice <> model.ThemeMode then
-                manager.WritePreference("theme", choice)
-                Theme.apply Avalonia.Application.Current choice
-            { model with ThemeMode = choice }, Cmd.none
+            editSettings (fun draft -> { draft with ThemeMode = [|"dark"; "light"; "system"|][index] })
         | SelectTheme _ -> model, Cmd.none
-        | SetCloseToTray enabled ->
-            manager.WritePreference("tray.close", if enabled then "true" else "false")
-            { model with CloseToTray = enabled }, Cmd.none
-        | SetClipboardEnabled enabled ->
+        | SetCloseToTray enabled -> editSettings (fun draft -> { draft with CloseToTray = enabled })
+        | SetClipboardEnabled enabled -> editSettings (fun draft -> { draft with ClipboardEnabled = enabled })
+        | ToggleClipboard ->
+            let enabled = not model.ClipboardEnabled
             manager.WritePreference("clipboard.enabled", if enabled then "true" else "false")
             services.SetClipboardEnabled enabled
-            { model with ClipboardEnabled = enabled }, Cmd.none
-        | SetQuotaLimit text -> { model with QuotaLimitText = text }, Cmd.none
-        | SetQuotaPeriod text -> { model with QuotaPeriodText = text }, Cmd.none
-        | SaveQuota ->
-            try
-                let limit =
-                    if String.IsNullOrWhiteSpace model.QuotaLimitText then 0L
-                    else int64 (Decimal.Parse(model.QuotaLimitText, CultureInfo.InvariantCulture) * 1048576M)
-                let minutes = Double.Parse(model.QuotaPeriodText, CultureInfo.InvariantCulture)
-                manager.ConfigureQuota(limit, TimeSpan.FromMinutes minutes)
-                flash "流量配额已保存" ({ model with Quota = manager.Quota }, Cmd.none)
-            with _ -> userError "请填写有效的配额和周期；配额为空表示关闭，周期至少 1 秒" model
+            { model with ClipboardEnabled = enabled
+                         SettingsDraft = { model.SettingsDraft with ClipboardEnabled = enabled } }, Cmd.none
+        | SetQuotaLimit text -> editSettings (fun draft -> { draft with QuotaLimitText = text })
+        | SetQuotaPeriod text -> editSettings (fun draft -> { draft with QuotaPeriodText = text })
         | ClipboardObserved text ->
             if not model.ClipboardEnabled then model, Cmd.none
             elif model.Url <> "" || not model.Drafts.IsEmpty then
@@ -484,14 +532,14 @@ module Workspace =
                 model.Drafts |> List.mapi (fun i draft ->
                     if i = index then { draft with Category = choices |> List.tryItem selected |> Option.flatten } else draft)
             { model with Drafts = drafts }, Cmd.none
-        | CancelBatch -> { model with Drafts = []; OpenPanel = None }, Cmd.none
+        | CancelBatch -> { model with Drafts = []; BatchQueue = None; Page = TaskList }, Cmd.none
         | ConfirmBatch ->
             let remaining = ResizeArray<Draft>()
             let errors = ResizeArray<string>()
             for draft in model.Drafts do
                 try
                     manager.Add(draft.Url, draft.Directory, fileName = draft.FileName, expectedSha256 = draft.Sha256,
-                                ?category = draft.Category, ?queueId = model.SelectedQueue, addOnly = model.BatchAddOnly) |> ignore
+                                ?category = draft.Category, ?queueId = model.BatchQueue, addOnly = model.BatchAddOnly) |> ignore
                 with ex ->
                     remaining.Add draft
                     errors.Add ex.Message
@@ -499,18 +547,43 @@ module Workspace =
                 userError (String.Join("；", errors)) { model with Drafts = List.ofSeq remaining }
             else
                 flash $"已添加 {model.Drafts.Length} 个任务"
-                    ({ model with Drafts = []; Url = ""; SaveDir = ""; FileName = ""; OpenPanel = None }, Cmd.none)
+                    ({ model with Drafts = []; Url = ""; SaveDir = ""; FileName = ""; BatchQueue = None; Page = TaskList }, Cmd.none)
         | SetExpectedSha256 s -> { model with ExpectedSha256 = s }, Cmd.none
         | SelectCategory index ->
             let choices = None :: Some "" :: (model.Categories |> List.map (fun category -> Some category.Name))
             { model with Category = choices |> List.tryItem index |> Option.flatten }, Cmd.none
-        | SetCategoryRules text -> { model with CategoryRulesText = text }, Cmd.none
         | SaveCategories ->
             try
-                let rules = Classification.parse model.CategoryRulesText
-                manager.SaveCategories rules
-                flash "分类规则已保存" ({ model with Categories = rules; Category = None; OpenPanel = None }, Cmd.none)
+                let rules = model.CategoryRules |> List.map _.Rule
+                let fields = rules |> List.collect (fun rule -> [ rule.Name; rule.Extensions; rule.Directory ])
+                if fields |> List.exists (fun (value: string) -> value.IndexOfAny([|'|'; '\r'; '\n'|]) >= 0) then
+                    invalidArg "rules" "分类名称、扩展名和目录不能包含 | 或换行"
+                manager.SaveCategories (rules |> List.map (fun rule -> { rule with Name = rule.Name.Trim() }))
+                let saved = manager.Categories()
+                let categoryRules =
+                    if saved.Length = model.CategoryRules.Length then
+                        List.map2 (fun draft rule -> { draft with Rule = rule }) model.CategoryRules saved
+                    else
+                        List.map categoryDraft saved
+                let categoryPrefix = "分类 · "
+                let facet =
+                    if model.Facet.StartsWith categoryPrefix then
+                        let name = model.Facet.Substring categoryPrefix.Length
+                        if saved |> List.exists (fun rule -> rule.Name = name) then model.Facet else ""
+                    else model.Facet
+                flash "分类规则已保存" ({ model with Categories = saved; CategoryRules = categoryRules; Category = None; Facet = facet }, Cmd.none)
             with :? ArgumentException as error -> userError error.Message model
+        | AddCategoryRule ->
+            { model with CategoryRules = model.CategoryRules @ [ categoryDraft { Name = ""; Extensions = ""; Directory = "" } ] }, Cmd.none
+        | EditCategoryRule(id, field, text) ->
+            { model with CategoryRules = editCategoryRule id field text model.CategoryRules }, Cmd.none
+        | RemoveCategoryRule id ->
+            { model with CategoryRules = model.CategoryRules |> List.filter (fun draft -> draft.Id <> id) }, Cmd.none
+        | PickCategoryRuleDirectory id ->
+            model, Cmd.OfTask.perform services.PickFolder () (fun path -> CategoryRuleDirectoryPicked(id, path))
+        | CategoryRuleDirectoryPicked(_, None) -> model, Cmd.none
+        | CategoryRuleDirectoryPicked(id, Some path) ->
+            { model with CategoryRules = editCategoryRule id RuleDirectory path model.CategoryRules }, Cmd.none
         | Add addOnly -> addItems model.Url addOnly model.RequestContext
         | ToggleDetail id ->
             let selected = if model.DetailTask = Some id then None else Some id
@@ -538,7 +611,7 @@ module Workspace =
             | Ok None -> flash "扫描通过" (next, Cmd.none)
             | Error error -> userError error next
         | EditSource id ->
-            { model with ReplacementUrl = ""; ReplacementContext = None; OpenPanel = Some(RefreshSource id) }, Cmd.none
+            { model with ReplacementUrl = ""; ReplacementContext = None; Page = RefreshSource id }, Cmd.none
         | SetReplacementUrl url -> { model with ReplacementUrl = url }, Cmd.none
         | EditReplacementContext enabled ->
             { model with ReplacementContext = if enabled then Some RequestContext.empty else None }, Cmd.none
@@ -548,7 +621,7 @@ module Workspace =
             try
                 manager.UpdateSource(id, model.ReplacementUrl, ?requestContext = model.ReplacementContext)
                 manager.Resume id
-                flash "下载地址已更新" ({ model with OpenPanel = None; ReplacementUrl = ""; ReplacementContext = None }, Cmd.none)
+                flash "下载地址已更新" ({ model with Page = TaskList; ReplacementUrl = ""; ReplacementContext = None }, Cmd.none)
             with
             | :? ArgumentException as e -> userError e.Message model
             | :? InvalidOperationException as e -> userError e.Message model
@@ -559,35 +632,54 @@ module Workspace =
             { model with RequestContext = next }, Cmd.none
         | QueueChanged -> refreshQueues manager model, Cmd.none
         | SelectQueueIndex index ->
-            let choices = None :: (model.Queues |> List.map Some)
-            match List.tryItem index choices with
-            | Some choice when Option.map (fun queue -> queue.Id) choice <> model.SelectedQueue ->
-                let selected = choice |> Option.map (fun queue -> queue.Id)
-                let plan = choice |> Option.bind (fun queue -> queue.Plan)
+            match List.tryItem index (None :: (targetQueues model.Queues |> List.map (fun q -> Some q.Id))) with
+            | Some queue -> { model with TargetQueue = queue }, Cmd.none
+            | None -> model, Cmd.none
+        | SelectQueue id ->
+            match model.Queues |> List.tryFind (fun queue -> queue.Id = id) with
+            | None -> model, Cmd.none
+            | Some queue when model.SelectedQueue = Some id -> { model with Page = TaskList }, Cmd.none
+            | Some queue ->
                 let kind, exe, args =
-                    match choice |> Option.map _.Completion with
-                    | Some PlaySound -> 1, "", ""
-                    | Some OpenFolder -> 2, "", ""
-                    | Some(RunCommand(exe,args)) -> 3, exe, String.concat "\n" args
-                    | Some ExitRay -> 4, "", ""
-                    | _ -> 0, "", ""
-                refreshQueues manager { model with SelectedQueue = selected; PlanInput = planInput plan; QueueName = ""
+                    match queue.Completion with
+                    | PlaySound -> 1, "", ""
+                    | OpenFolder -> 2, "", ""
+                    | RunCommand(exe, args) -> 3, exe, String.concat "\n" args
+                    | ExitRay -> 4, "", ""
+                    | NoAction -> 0, "", ""
+                refreshQueues manager { model with Page = TaskList; Filter = All; SelectedQueue = Some id
+                                                   PlanInput = planInput queue.Plan; QueueName = ""; QueueSection = None
                                                    ActionKind = kind; ActionProgram = exe; ActionArgs = args }, Cmd.none
-            | _ -> model, Cmd.none
         | SetQueueName name -> { model with QueueName = name }, Cmd.none
         | CreateQueue ->
             try
                 let queue = manager.CreateQueue model.QueueName
-                let next = { model with SelectedQueue = Some queue.Id; QueueName = ""; PlanInput = emptyPlan; ActionKind = 0; ActionProgram = ""; ActionArgs = "" }
+                let next = { model with Page = TaskList; Filter = All; QueueSection = None; SelectedQueue = Some queue.Id; QueueName = ""; PlanInput = emptyPlan; ActionKind = 0; ActionProgram = ""; ActionArgs = "" }
                 refreshQueues manager next, Cmd.none
             with
             | :? ArgumentException as ex -> userError ex.Message model
             | _ -> userError "无法创建队列" model
         | RenameQueue ->
-            queueAction (fun () -> model.SelectedQueue |> Option.iter (fun id -> manager.RenameQueue(id, model.QueueName))) model
+            match model.SelectedQueue with
+            | Some id ->
+                try
+                    if String.IsNullOrWhiteSpace model.QueueName then invalidArg "name" "请先填写新的队列名称"
+                    manager.RenameQueue(id, model.QueueName)
+                    refreshQueues manager { model with QueueName = "" }, Cmd.none
+                with
+                | :? ArgumentException as ex -> userError ex.Message model
+                | _ -> userError "无法更新队列，请检查计划和当前队列状态" model
+            | None -> model, Cmd.none
         | DeleteQueue ->
-            queueAction (fun () -> model.SelectedQueue |> Option.iter manager.DeleteQueue)
-                { model with SelectedQueue = None; QueueName = ""; PlanInput = emptyPlan }
+            match model.SelectedQueue with
+            | Some id ->
+                try
+                    manager.DeleteQueue id
+                    refreshQueues manager { model with Filter = All; SelectedQueue = None; QueueName = ""; PlanInput = emptyPlan; QueueSection = None }, Cmd.none
+                with
+                | :? ArgumentException as ex -> userError ex.Message model
+                | _ -> userError "无法更新队列，请检查计划和当前队列状态" model
+            | None -> model, Cmd.none
         | MoveToQueue(id, index) ->
             match model.Queues |> List.tryItem index with
             | Some queue when manager.QueueOf id <> queue.Id ->
@@ -693,53 +785,91 @@ module Workspace =
                 | Some id when tasks |> List.exists (fun t -> t.Id = id && t.State = Running) -> manager.ChunkMap id
                 | _ -> model.DetailChunks
             { model with Tasks = tasks; DetailChunks = chunks; SpeedSamples = total :: List.truncate 29 model.SpeedSamples }, Cmd.none
-        | ShowSettings -> { model with OpenPanel = Some Settings }, Cmd.none
+        | ShowSettings -> { model with Page = Settings }, Cmd.none
+        | Navigate Batch when model.Drafts.IsEmpty -> model, Cmd.none
+        | Navigate NewQueue when model.Page <> NewQueue -> { model with Page = NewQueue; QueueName = "" }, Cmd.none
+        | Navigate page -> { model with Page = page }, Cmd.none
+        | ToggleMoreOptions -> { model with MoreOptions = not model.MoreOptions; RequestOptions = false }, Cmd.none
+        | ToggleRequestOptions -> { model with RequestOptions = not model.RequestOptions }, Cmd.none
+        | ToggleQueueSection section ->
+            { model with QueueSection = if model.QueueSection = Some section then None else Some section }, Cmd.none
         | SetSearch text -> { model with Search = text }, Cmd.none
-        | Dismiss when model.PendingRemove.IsSome -> { model with PendingRemove = None }, Cmd.none
-        | Dismiss when model.OpenPanel = Some Batch -> { model with OpenPanel = None; Drafts = [] }, Cmd.none
-        | Dismiss -> { model with OpenPanel = None }, Cmd.none
-        | SetFilter f -> { model with Filter = f }, Cmd.none
-        | TogglePanel panel ->
-            { model with OpenPanel = if model.OpenPanel = Some panel then None else Some panel }, Cmd.none
-        | SetConnText s -> { model with ConnText = s }, Cmd.none
-        | SetConcurrentText s -> { model with ConcurrentText = s }, Cmd.none
-        | SetLimitText s -> { model with LimitText = s }, Cmd.none
+        | Dismiss when model.Page = TaskList && model.PendingRemove.IsSome -> { model with PendingRemove = None }, Cmd.none
+        | Dismiss when model.Page = Batch -> { model with Page = TaskList; Drafts = []; BatchQueue = None }, Cmd.none
+        | Dismiss when model.Page <> TaskList ->
+            { model with Page = TaskList; ReplacementUrl = ""; ReplacementContext = None }, Cmd.none
+        | Dismiss when model.RequestOptions -> { model with RequestOptions = false }, Cmd.none
+        | Dismiss when model.MoreOptions -> { model with MoreOptions = false }, Cmd.none
+        | Dismiss -> { model with QueueSection = None }, Cmd.none
+        | SetFilter f ->
+            { model with Page = TaskList; Filter = f; SelectedQueue = None; QueueOrder = []; QueueSection = None; QueueName = "" }, Cmd.none
+        | SetConnText s -> editSettings (fun draft -> { draft with ConnText = s })
+        | SetConcurrentText s -> editSettings (fun draft -> { draft with ConcurrentText = s })
+        | SetLimitText s -> editSettings (fun draft -> { draft with LimitText = s })
         | ApplySettings ->
-            let conn =
-                match Int32.TryParse(model.ConnText.Trim()) with
-                | true, n -> n
-                | _ -> manager.Settings.ConnectionsPerTask
-
-            let concurrent =
-                match Int32.TryParse(model.ConcurrentText.Trim()) with
-                | true, n -> n
-                | _ -> manager.Settings.MaxConcurrentTasks
-
-            let limit =
-                match Int64.TryParse(model.LimitText.Trim()) with
-                | true, n when n > 0L -> Some(n * 1024L)
-                | _ -> None
-
-            let next =
-                { manager.Settings with
-                    SaveDirectory = manager.Settings.SaveDirectory
-                    ConnectionsPerTask = conn
-                    MaxConcurrentTasks = concurrent
-                    SpeedLimitBytesPerSecond = limit }
-                |> EngineSettings.clamp
-
-            manager.UpdateSettings next
-            services.SaveSettings next
-
-            flash
-                "设置已保存"
-                ({ model with
-                    ConnText = string next.ConnectionsPerTask
-                    ConcurrentText = string next.MaxConcurrentTasks
-                    AppliedLimit = next.SpeedLimitBytesPerSecond
-                    LimitText = limitText next
-                    OpenPanel = None },
-                 Cmd.none)
+            try
+                let draft = model.SettingsDraft
+                let current = manager.Settings
+                let quota = manager.Quota
+                let positive label (value: string) =
+                    match Int32.TryParse(value.Trim()) with
+                    | true, n when n > 0 -> n
+                    | _ -> invalidArg "settings" $"{label}必须是正整数"
+                let transferLimit =
+                    if draft.LimitText = limitText current then current.SpeedLimitBytesPerSecond
+                    elif String.IsNullOrWhiteSpace draft.LimitText then None
+                    else
+                        match Int64.TryParse(draft.LimitText.Trim()) with
+                        | true, 0L -> None
+                        | true, n when n > 0L && n <= Int64.MaxValue / 1024L -> Some (n * 1024L)
+                        | _ -> invalidArg "settings" "速度上限须为非负整数（KB/s），留空表示不限速"
+                let parseQuota message (value: string) =
+                    match Decimal.TryParse(value.Trim(), NumberStyles.Number, CultureInfo.InvariantCulture) with
+                    | true, n -> n
+                    | _ -> invalidArg "quota" message
+                let quotaError = "请填写有效的周期流量配额（MiB），留空表示关闭"
+                let periodError = "配额周期范围为 1 秒至 366 天，请以分钟填写"
+                let quotaLimit =
+                    if draft.QuotaLimitText = quotaLimitText quota then quota.LimitBytes
+                    elif String.IsNullOrWhiteSpace draft.QuotaLimitText then 0L
+                    else
+                        let mib = parseQuota quotaError draft.QuotaLimitText
+                        if mib < 0M || mib > decimal Int64.MaxValue / 1048576M then invalidArg "quota" quotaError
+                        int64 (mib * 1048576M)
+                let periodSeconds =
+                    if draft.QuotaPeriodText = quotaPeriodText quota then quota.PeriodSeconds
+                    else
+                        let minutes = parseQuota periodError draft.QuotaPeriodText
+                        if minutes < 0M || minutes > 527040M then invalidArg "quota" periodError
+                        let seconds = minutes * 60M
+                        if seconds < 1M then invalidArg "quota" periodError
+                        int64 seconds
+                let next =
+                    { current with ConnectionsPerTask = positive "每任务连接数" draft.ConnText
+                                   MaxConcurrentTasks = positive "同时下载数" draft.ConcurrentText
+                                   SpeedLimitBytesPerSecond = transferLimit }
+                    |> EngineSettings.clamp
+                if quotaLimit <> quota.LimitBytes || periodSeconds <> quota.PeriodSeconds then
+                    manager.ConfigureQuota(quotaLimit, TimeSpan.FromSeconds(float periodSeconds))
+                if next <> current then
+                    manager.UpdateSettings next
+                    services.SaveSettings next
+                if Theme.mode (manager.ReadPreference "theme") <> draft.ThemeMode then
+                    manager.WritePreference("theme", draft.ThemeMode)
+                    Theme.apply Avalonia.Application.Current draft.ThemeMode
+                if (manager.ReadPreference "tray.close" = Some "true") <> draft.CloseToTray then
+                    manager.WritePreference("tray.close", if draft.CloseToTray then "true" else "false")
+                if draft.ClipboardEnabled <> model.ClipboardEnabled then
+                    manager.WritePreference("clipboard.enabled", if draft.ClipboardEnabled then "true" else "false")
+                    services.SetClipboardEnabled draft.ClipboardEnabled
+                let appliedQuota = manager.Quota
+                flash "设置已保存"
+                    ({ model with SettingsDraft = settingsDraft manager next appliedQuota
+                                  ClipboardEnabled = draft.ClipboardEnabled
+                                  AppliedLimit = next.SpeedLimitBytesPerSecond; Quota = appliedQuota }, Cmd.none)
+            with
+            | :? ArgumentException as error -> userError error.Message model
+            | :? OverflowException -> userError "配额或周期超出有效范围" model
         | PickFolder ->
             model, Cmd.OfTask.perform services.PickFolder () FolderPicked
         | FolderPicked path ->

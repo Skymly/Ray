@@ -18,6 +18,7 @@
     <Compile Include="DesktopInstance.fs" />
     <Compile Include="Shell.fs" />
     <Compile Include="Theme.fs" />
+    <Compile Include="Icons.fs" />
     <Compile Include="UiComponents.fs" />
     <Compile Include="DownloadTools.fs" />
     <Compile Include="ClipboardWatcher.fs" />

@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Threading
 open Avalonia
+open Avalonia.Automation
 open Avalonia.Controls
 open Avalonia.Headless
 open Avalonia.Interactivity
@@ -26,6 +27,13 @@ type private TestClock(now: DateTimeOffset) =
 let private controls<'Control when 'Control :> Visual> (window: Window) =
     window.GetVisualDescendants()
     |> Seq.choose (function :? 'Control as control -> Some control | _ -> None)
+    |> Seq.filter (fun control -> control.IsEffectivelyVisible)
+
+let private named<'Control when 'Control :> Control> (window: Window) name =
+    window.GetVisualDescendants()
+    |> Seq.filter _.IsEffectivelyVisible
+    |> Seq.choose (function :? 'Control as control -> Some control | _ -> None)
+    |> Seq.find (fun control -> (box control :?> StyledElement).Name = name)
 
 [<Fact>]
 let ``clipboard links deduplicate notifications and suppress Ray copies`` () =
@@ -63,47 +71,92 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
         window.Show()
 
         let dispatch () = Dispatcher.UIThread.RunJobs()
-        let click label =
-            let button = controls<Button> window |> Seq.find (fun button -> Object.Equals(button.Content, label))
+        let clickControl (button: Button) =
             button.RaiseEvent(RoutedEventArgs(Button.ClickEvent))
             dispatch ()
+        let click (label: string) =
+            controls<Button> window
+            |> Seq.find (fun button -> Object.Equals(button.Content, label) || AutomationProperties.GetName button = label)
+            |> clickControl
         let edit placeholder text =
             let input = controls<TextBox> window |> Seq.find (fun input -> input.PlaceholderText = placeholder)
             input.Text <- text
+            dispatch ()
+        let setText name text =
+            (named<TextBox> window name).Text <- text
+            dispatch ()
+        let select name index =
+            (named<ComboBox> window name).SelectedIndex <- index
             dispatch ()
         let getQueue () = manager.Queues() |> List.find (fun current -> current.Id = queue.Id)
 
         try
             dispatch ()
             click "设置"
-            click "下载工具"
-            let tool = window.OwnedWindows |> Seq.exactlyOne
-            let selector = controls<ComboBox> window |> Seq.find (fun control -> control.Name = "ThemeMode")
-            selector.SelectedIndex <- 1
+            select "ThemeMode" 1
+            (named<ToggleSwitch> window "CloseToTray").IsChecked <- Nullable true
             dispatch ()
+            setText "配额周期" "0"
+            click "保存设置"
+            Assert.Equal(None, manager.ReadPreference "theme")
+            Assert.Equal(None, manager.ReadPreference "tray.close")
+            Assert.Equal(0L, manager.Quota.LimitBytes)
+            Assert.Equal(Styling.ThemeVariant.Dark, window.ActualThemeVariant)
+            setText "配额周期" "1.5"
+            setText "周期配额" "1"
+            setText "同时下载" "2"
+            click "保存设置"
             Assert.Equal(Some "light", manager.ReadPreference "theme")
-            Assert.Equal(Styling.ThemeVariant.Light, tool.ActualThemeVariant)
-            Assert.Equal(Media.Color.Parse("#EFF3F8"), (tool.Background :?> Media.ISolidColorBrush).Color)
+            Assert.Equal(Some "true", manager.ReadPreference "tray.close")
+            Assert.Equal(1048576L, manager.Quota.LimitBytes)
+            Assert.Equal(90L, manager.Quota.PeriodSeconds)
+            Assert.Equal(2, manager.Settings.MaxConcurrentTasks)
+            click "下载工具"
+            Assert.Empty(window.OwnedWindows)
+            let tabs = named<TabControl> window "DownloadToolTabs"
+            Assert.Equal(Styling.ThemeVariant.Light, tabs.ActualThemeVariant)
+            (named<TextBox> window "CrawlUrl").Text <- "https://example.test/fixture"
+            click "设置"
+            select "ThemeMode" 2
+            click "保存设置"
+            Assert.Equal(Styling.ThemeVariant.Default, Application.Current.RequestedThemeVariant)
+            select "ThemeMode" 0
+            click "保存设置"
+            Assert.Equal(Styling.ThemeVariant.Dark, window.ActualThemeVariant)
+            click "下载工具"
+            Assert.Same(tabs, named<TabControl> window "DownloadToolTabs")
+            Assert.Equal("https://example.test/fixture", (named<TextBox> window "CrawlUrl").Text)
+            clickControl (named<Button> window "ClipboardStatus")
+            Assert.Equal(Some "true", manager.ReadPreference "clipboard.enabled")
+            clickControl (named<Button> window "ClipboardStatus")
+            Assert.Equal(Some "false", manager.ReadPreference "clipboard.enabled")
+            click "全部"
+            let assertSort expected =
+                Assert.Equal<string>(expected, (named<ComboBox> window "TaskSort").SelectedItem :?> string)
+            assertSort "默认排序"
+            clickControl (named<Button> window ("QueueNav" + queue.Id.ToString("N")))
+            assertSort "队列顺序"
+            select "TaskSort" 2
+            assertSort "文件名称"
+            click "全部"
+            assertSort "文件名称"
+            select "TaskSort" 0
+            assertSort "默认排序"
             window.Width <- 840.
             window.Height <- 520.
             window.SetRenderScaling(1.5)
-            tool.Width <- 840.
-            tool.Height <- 520.
-            tool.SetRenderScaling(1.5)
             dispatch ()
+            Assert.Empty(controls<ComboBox> window |> Seq.filter (fun c -> c.Name = "QueueSelector"))
+            clickControl (named<Button> window "ComposerOptions")
             for name in ["QueueSelector"; "TaskFacet"; "TaskSort"; "DownloadUrl"] do
-                let control = controls<Control> window |> Seq.find (fun c -> c.Name = name)
+                let control = named<Control> window name
                 let origin = control.TranslatePoint(Point(), window).Value
                 Assert.InRange(origin.X, 0., window.ClientSize.Width - control.Bounds.Width + 1.)
-            Assert.Equal(1.5, tool.RenderScaling)
-            selector.SelectedIndex <- 2
-            dispatch ()
-            Assert.Equal(Styling.ThemeVariant.Default, Application.Current.RequestedThemeVariant)
-            selector.SelectedIndex <- 0
-            dispatch ()
-            Assert.Equal(Styling.ThemeVariant.Dark, window.ActualThemeVariant)
-            tool.Close()
-            click "设置"
+            select "QueueSelector" 1
+            Assert.Empty(controls<Button> window |> Seq.filter (fun b -> Object.Equals(b.Content, "定时计划")))
+            select "QueueSelector" 0
+            clickControl (named<Button> window "ComposerOptions")
+
             store.SaveChunks(original.Id, [ { Index = 0; Offset = 0L; Length = 13L; Completed = true } ])
             click "详情"
             Assert.Single(controls<Grid> window |> Seq.filter (fun grid -> grid.Name = "ChunkMap")) |> ignore
@@ -117,10 +170,15 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
             Assert.True(shows "SHA-256 校验通过")
             click "收起"
             Assert.Empty(controls<Grid> window |> Seq.filter (fun grid -> grid.Name = "ChunkMap"))
-            let selector = controls<ComboBox> window |> Seq.find (fun control -> control.Name = "QueueSelector")
-            selector.SelectedIndex <- 2
-            dispatch ()
-            click "队列管理"
+
+            clickControl (named<Button> window ("QueueNav" + queue.Id.ToString("N")))
+            edit "粘贴 HTTP / m3u8 / magnet 链接，或拖入种子文件" "https://example.test/default-only.bin"
+            click "仅添加"
+            let defaultOnly = manager.Snapshot() |> List.find (fun task -> task.Url.EndsWith "default-only.bin")
+            Assert.Equal(DownloadQueue.DefaultId, manager.QueueOf defaultOnly.Id)
+            Assert.NotEqual(queue.Id, manager.QueueOf defaultOnly.Id)
+
+            click "定时计划"
             edit "开始 yyyy-MM-dd HH:mm" "2025-02-10 10:01"
             edit "停止（可选）" "2025-02-10 10:02"
             edit "周期间隔（分钟）" "4"
@@ -154,8 +212,31 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
             click "分类规则"
             let documents = Path.Combine(directory, "documents")
             let once = Path.Combine(directory, "only-once")
-            edit "分类规则" $"文档|.pdf|{documents}"
+            let ruleInputs name = controls<TextBox> window |> Seq.filter (fun input -> input.Name = name) |> Seq.toArray
+            let nameInputs = ruleInputs "CategoryName"
+            let extensionInputs = ruleInputs "CategoryExtensions"
+            let directoryInputs = ruleInputs "CategoryDirectory"
+            let documentIndex = nameInputs |> Array.findIndex (fun input -> input.Text = "文档")
+            extensionInputs[documentIndex].Text <- ".pdf"
+            directoryInputs[documentIndex].Text <- documents
+            dispatch ()
+            click "+ 添加规则"
+            let addedIndex = (ruleInputs "CategoryName").Length - 1
+            ((ruleInputs "CategoryName")[addedIndex]).Text <- " 文档 "
+            ((ruleInputs "CategoryExtensions")[addedIndex]).Text <- ".dup"
+            dispatch ()
             click "保存分类规则"
+            Assert.Equal(None, manager.ReadPreference "categories")
+            let deleteButtons = controls<Button> window |> Seq.filter (fun button -> button.Name = "DeleteCategoryRule") |> Seq.toArray
+            clickControl deleteButtons[addedIndex]
+            click "保存分类规则"
+            let storedCategories = manager.ReadPreference "categories" |> Option.get
+            Assert.Contains($"文档|.pdf|{documents}", storedCategories)
+            Assert.DoesNotContain(".dup", storedCategories)
+
+            click "全部"
+            clickControl (named<Button> window "ComposerOptions")
+            select "QueueSelector" 1
             edit "粘贴 HTTP / m3u8 / magnet 链接，或拖入种子文件" "https://example.test/one.pdf\nhttps://example.test/two.pdf"
             click "仅添加"
             let names = controls<TextBox> window |> Seq.filter (fun input -> input.PlaceholderText = "文件名") |> Seq.toArray
@@ -165,6 +246,11 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
             let directories = controls<TextBox> window |> Seq.filter (fun input -> input.PlaceholderText = "本次目录") |> Seq.toArray
             directories[1].Text <- once
             dispatch ()
+            click "全部"
+            select "QueueSelector" 0
+            click "批量确认"
+            let preserved = controls<TextBox> window |> Seq.filter (fun input -> input.PlaceholderText = "文件名") |> Seq.toArray
+            Assert.Equal("first.pdf", preserved[0].Text)
             click "确认批量添加"
             let first = manager.Snapshot() |> List.find (fun task -> task.FileName = "first.pdf")
             let second = manager.Snapshot() |> List.find (fun task -> task.Url.EndsWith "two.pdf")
@@ -172,17 +258,13 @@ let ``queue controls save all plan fields and trigger recurring downloads`` () =
             Assert.Equal(once, Path.GetDirectoryName second.SavePath)
             Assert.Equal(queue.Id, manager.QueueOf first.Id)
             Assert.Equal(directory, manager.Settings.SaveDirectory)
-            let combo name = controls<ComboBox> window |> Seq.find (fun c -> c.Name = name)
-            (combo "TaskSort").SelectedIndex <- 2
-            dispatch ()
+            select "TaskSort" 2
             let pdfNames () =
                 controls<TextBlock> window |> Seq.map _.Text |> Seq.filter (fun name -> name = "first.pdf" || name = "two.pdf") |> Seq.toList
             Assert.True((pdfNames () = ["first.pdf"; "two.pdf"]), "sorted task cards")
-            (combo "TaskFacet").SelectedIndex <- 2
-            dispatch ()
+            select "TaskFacet" 2
             Assert.Empty(pdfNames ())
-            (combo "TaskFacet").SelectedIndex <- 1
-            dispatch ()
+            select "TaskFacet" 1
             edit "搜索文件名、链接或分类" "first"
             Assert.True((pdfNames () = ["first.pdf"]), "combined search and protocol")
             click "已完成"

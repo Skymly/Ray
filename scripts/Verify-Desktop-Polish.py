@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import threading
 import time
@@ -15,6 +16,11 @@ from pywinauto.application import Application
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = Path(os.environ.get("RAY_VERIFY_EXECUTABLE", ROOT / "src/Ray.App/bin/Debug/net8.0/Ray.App.exe"))
+COMMON = runpy.run_path(str(Path(__file__).with_name("Verify-Desktop.py")))
+click_id = COMMON["click_id"]
+show_tasks = COMMON["show_tasks"]
+show_tools = COMMON["show_tools"]
+toggle_control = COMMON["toggle_control"]
 
 
 class RangeFixture(BaseHTTPRequestHandler):
@@ -64,23 +70,25 @@ def main():
         app = Application(backend="uia").connect(process=process.pid, timeout=20)
         window = app.window(title="Ray")
         window.wait("visible", timeout=20)
-        window.child_window(title="设置", control_type="Button").invoke()
-        tray = window.child_window(title="关闭窗口时最小化到托盘", control_type="CheckBox")
-        assert tray.get_toggle_state() == 0
-        tray.toggle()
+        click_id(window, "NavSettings")
+        tray = window.child_window(auto_id="CloseToTray")
+        tray.wait("visible", timeout=10)
+        assert tray.iface_toggle.CurrentToggleState == 0
+        toggle_control(window, "CloseToTray")
+        window.child_window(title="保存设置", control_type="Button").invoke()
         time.sleep(0.3)
         win32gui.PostMessage(window.wrapper_object().handle, win32con.WM_CLOSE, 0, 0)
         window.wait_not("visible", timeout=5)
         assert process.poll() is None
         assert subprocess.run([str(APP)], env=env, timeout=8, check=True).returncode == 0
         window.wait("visible", timeout=5)
-        tray.toggle()
-        time.sleep(0.3)
+        toggle_control(window, "CloseToTray")
         theme = window.child_window(auto_id="ThemeMode", control_type="ComboBox")
         theme.select("浅色")
+        window.child_window(title="保存设置", control_type="Button").invoke()
         time.sleep(0.4)
         window.capture_as_image().save(data / "light-settings.png")
-        window.child_window(title="设置", control_type="Button").invoke()
+        show_tasks(window)
         window.child_window(auto_id="DownloadUrl", control_type="Edit").iface_value.SetValue(
             f"http://127.0.0.1:{server.server_port}/Ray-map.bin")
         window.child_window(title="添加", control_type="Button").invoke()
@@ -91,12 +99,10 @@ def main():
         window.capture_as_image().save(data / "light-chunk-map.png")
         dpi = resize_client(window, 840, 520)
         window.capture_as_image().save(data / "minimum-main.png")
-        window.child_window(title="下载工具", control_type="Button").invoke()
-        tools = window.child_window(title="Ray 下载工具", control_type="Window")
-        tools.wait("visible", timeout=10)
+        tools = show_tools(window)
         resize_client(tools, 840, 520)
         tools.capture_as_image().save(data / "minimum-tools.png")
-        tools.close()
+        show_tasks(window)
         RangeFixture.release.set()
         window.child_window(title="完成", control_type="Text").wait("visible", timeout=20)
         window.close()
